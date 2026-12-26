@@ -1,12 +1,20 @@
-// city_defense.zc — ZCEngine 2.5D Infinite-Wave City Defense
+// city_defense.zc — ZCEngine Two-Part 2.5D City Defense (Ville x Muraille)
 //
 // 100% Canonical ZC (--strict-syntax, zero malloc, zero floats in simulation):
-//   - Left side (x < 0): City Keep, Farms (passive gold/sec), Barracks (defender squads)
-//   - Center (x = 0): City Wall + Defense Tower
-//   - Right side (x > 0 -> 0): Infinite scaling enemy waves (normal + elites)
-//   - Equilibrium loop: defeating wave W advances to W+1; if wave W overwhelms the wall,
-//     the city repairs and stabilizes on wave max(1, W-1) to farm gold until upgrades break
-//     the equilibrium and push further!
+//   PART 1 — INSIDE THE WALL (Left, 5 buildable city plots):
+//     [A/D] or [Left/Right] Select plot 0..4
+//     [1] FERME     -> Or + Capacite POP
+//     [2] SCIERIE   -> Bois (batiments, archers, muraille)
+//     [3] CARRIERE  -> Pierre (renforcer la muraille)
+//     [4] CASERNE   -> Capacite POP + vitesse de formation
+//     [5] FORGE     -> Degats & PV des Soldats et Archers
+//
+//   PART 2 — THE WALL & TROOPS (Center/Right, infinite scaling enemy waves):
+//     [6] Recruter SOLDAT (18 Or + 8 Bois)   — corps-a-corps devant la muraille
+//     [7] Recruter ARCHER (20 Or + 14 Bois)  — poste SUR les creneaux de la muraille
+//     [8] Renforcer MUR   (22 Pierre + 14 Bois)
+//     [T] Auto-recrutement ON/OFF
+//     [S] Style HD2D <-> VOXEL (Minecraft) | [Q] Qualite | [R] Time-Travel Rewind
 
 import "std/env"
 import "std/io"
@@ -15,6 +23,8 @@ extern "C" {
     fn zcd_init() -> i32
     fn zcd_set_style(style: i32)
     fn zcd_parse_style(s: const *u8, len: i64) -> i32
+    fn zcd_set_slot(idx: i32, kind: i32, lvl: i32)
+    fn zcd_set_economy(selected_slot: i32, wood: i32, stone: i32, wood_ps: i32, stone_ps: i32, archers_count: i32, pop_max: i32, auto_recruit: i32)
     fn zcd_draw_reset()
     fn zcd_draw_push(x_q16: i32, z_q16: i32, hp: i32, max_hp: i32, kind: i32)
     fn zcd_render_frame(wave: i32, best_wave: i32, eq_wave: i32, gold: i32, gold_per_sec: i32, wall_hp: i32, wall_max_hp: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, enemies_alive: i32, defenders_alive: i32, eq_hold: i32, tick: i32, tier: i32, fire_flash: i32, filmstrip_slot: i32) -> i32
@@ -25,16 +35,21 @@ extern "C" {
     fn zcd_win_poll_key() -> i32
     fn zcd_win_close()
     fn zcd_print_summary(phase_tag: i32, wave: i32, best_wave: i32, eq_wave: i32, gold: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, kills: i32)
-    fn zcd_parse_int(s: const *u8, len: i64, fallback: i32) -> i32
 }
 
-const Q1: i32 := 65536i32
-const WALL_X: i32 := 32768i32 // x = +0.5 in front of wall
-const SPAWN_ENEMY_X: i32 := 720896i32 // x = +11.0 (right edge)
-const SPAWN_DEF_X: i32 := -131072i32 // x = -2.0 (barracks on left)
-const MAX_DEF_X: i32 := 163840i32 // x = +2.5 patrol line
+const BLD_EMPTY: i32 := 0i32
+const BLD_FARM: i32 := 1i32
+const BLD_LUMBER: i32 := 2i32
+const BLD_QUARRY: i32 := 3i32
+const BLD_BARRACKS: i32 := 4i32
+const BLD_FORGE: i32 := 5i32
 
-// Anti-OOP SoA tables (zero classes, zero heap)
+const WALL_X: i32 := 32768i32
+const SPAWN_ENEMY_X: i32 := 720896i32
+const SPAWN_DEF_X: i32 := -32768i32 // exits right out of the wall gate
+const MAX_DEF_X: i32 := 163840i32
+
+// Anti-OOP SoA tables (fixed capacity, zero malloc)
 table Enemies [cap 256] {
     state Alive {
         x: i32,
@@ -84,20 +99,36 @@ struct CityState {
     best_wave: i32,
     eq_wave: i32,
     eq_hold: i32,
+    // Three city resources
     gold: i32,
+    wood: i32,
+    stone: i32,
+    // Wall & Army
     wall_hp: i32,
     wall_max_hp: i32,
-    farm_lvl: i32,
-    tower_lvl: i32,
     wall_lvl: i32,
-    army_lvl: i32,
-    tower_cd: i32,
+    archers: i32,
+    auto_recruit: i32,
+    // 5 buildable city plots inside the wall (flat values = instant snapshot copy!)
+    s0_k: i32,
+    s0_l: i32,
+    s1_k: i32,
+    s1_l: i32,
+    s2_k: i32,
+    s2_l: i32,
+    s3_k: i32,
+    s3_l: i32,
+    s4_k: i32,
+    s4_l: i32,
+    selected_slot: i32,
+    // Timers & state
+    archer_cd: i32,
     tower_flash: i32,
     spawn_cd: i32,
     wave_to_spawn: i32,
     wave_spawned: i32,
-    def_cd: i32,
-    farm_cd: i32,
+    recruit_cd: i32,
+    econ_cd: i32,
     kills: i32,
     tick: i32,
     tier: i32,
@@ -129,25 +160,38 @@ fn bytes_eq(a: const u8[], b: const u8[]) -> bool {
 }
 
 fn make_initial_city() -> CityState {
+    // Starts with 1 Farm, 1 Lumbermill, 1 Barracks, and 2 empty plots ready to build!
     CityState {
         wave: 1i32,
         best_wave: 1i32,
         eq_wave: 0i32,
         eq_hold: 0i32,
-        gold: 40i32,
+        gold: 50i32,
+        wood: 36i32,
+        stone: 20i32,
         wall_hp: 260i32,
         wall_max_hp: 260i32,
-        farm_lvl: 1i32,
-        tower_lvl: 1i32,
         wall_lvl: 1i32,
-        army_lvl: 1i32,
-        tower_cd: 0i32,
+        archers: 1i32,
+        auto_recruit: 1i32,
+        s0_k: BLD_FARM,
+        s0_l: 1i32,
+        s1_k: BLD_LUMBER,
+        s1_l: 1i32,
+        s2_k: BLD_BARRACKS,
+        s2_l: 1i32,
+        s3_k: BLD_EMPTY,
+        s3_l: 0i32,
+        s4_k: BLD_EMPTY,
+        s4_l: 0i32,
+        selected_slot: 3i32,
+        archer_cd: 0i32,
         tower_flash: 0i32,
-        spawn_cd: 1i32,
+        spawn_cd: 2i32,
         wave_to_spawn: 6i32,
         wave_spawned: 0i32,
-        def_cd: 20i32,
-        farm_cd: 20i32,
+        recruit_cd: 18i32,
+        econ_cd: 15i32,
         kills: 0i32,
         tick: 0i32,
         tier: 0i32,
@@ -155,85 +199,73 @@ fn make_initial_city() -> CityState {
     }
 }
 
-fn clear_all_enemies() {
+fn get_slot_k(st: &CityState, idx: i32) -> i32 {
+    if idx == 0i32 { return st.s0_k }
+    if idx == 1i32 { return st.s1_k }
+    if idx == 2i32 { return st.s2_k }
+    if idx == 3i32 { return st.s3_k }
+    st.s4_k
+}
+
+fn get_slot_l(st: &CityState, idx: i32) -> i32 {
+    if idx == 0i32 { return st.s0_l }
+    if idx == 1i32 { return st.s1_l }
+    if idx == 2i32 { return st.s2_l }
+    if idx == 3i32 { return st.s3_l }
+    st.s4_l
+}
+
+fn set_slot(st: &CityState, idx: i32, kind: i32, lvl: i32) {
+    if idx == 0i32 {
+        st.s0_k = kind
+        st.s0_l = lvl
+    } else if idx == 1i32 {
+        st.s1_k = kind
+        st.s1_l = lvl
+    } else if idx == 2i32 {
+        st.s2_k = kind
+        st.s2_l = lvl
+    } else if idx == 3i32 {
+        st.s3_k = kind
+        st.s3_l = lvl
+    } else {
+        st.s4_k = kind
+        st.s4_l = lvl
+    }
+}
+
+fn sum_building_lvls(st: &CityState, kind: i32) -> i32 {
+    tot: i32 := 0i32
+    for i in 0..5 {
+        if get_slot_k(st, i as i32) == kind {
+            tot = tot + get_slot_l(st, i as i32)
+        }
+    }
+    tot
+}
+
+fn pop_capacity(st: &CityState) -> i32 {
+    2i32 + sum_building_lvls(st, BLD_FARM) * 2i32 + sum_building_lvls(st, BLD_BARRACKS) * 3i32
+}
+
+fn count_alive_enemies() -> i32 {
+    c: i32 := 0i32
     for e in Enemies.Alive {
-        e.hp = 0i32
+        if e.hp > 0i32 {
+            c = c + 1i32
+        }
     }
+    c
 }
 
-fn start_wave(st: &CityState, w: i32) {
-    st.wave = w
-    if w > st.best_wave {
-        st.best_wave = w
+fn count_alive_defenders() -> i32 {
+    c: i32 := 0i32
+    for d in Defenders.Alive {
+        if d.hp > 0i32 {
+            c = c + 1i32
+        }
     }
-    st.wave_to_spawn = 4i32 + w * 2i32
-    if st.wave_to_spawn > 48i32 {
-        st.wave_to_spawn = 48i32
-    }
-    st.wave_spawned = 0i32
-    st.spawn_cd = 2i32
-}
-
-fn farm_cost(lvl: i32) -> i32 {
-    30i32 + lvl * 25i32
-}
-
-fn tower_cost(lvl: i32) -> i32 {
-    35i32 + lvl * 30i32
-}
-
-fn wall_cost(lvl: i32) -> i32 {
-    30i32 + lvl * 25i32
-}
-
-fn army_cost(lvl: i32) -> i32 {
-    40i32 + lvl * 35i32
-}
-
-fn try_upgrade_farm(st: &CityState) -> bool {
-    c := farm_cost(st.farm_lvl)
-    if st.gold >= c {
-        st.gold = st.gold - c
-        st.farm_lvl = st.farm_lvl + 1i32
-        st.eq_hold = 0i32
-        return true
-    }
-    false
-}
-
-fn try_upgrade_tower(st: &CityState) -> bool {
-    c := tower_cost(st.tower_lvl)
-    if st.gold >= c {
-        st.gold = st.gold - c
-        st.tower_lvl = st.tower_lvl + 1i32
-        st.eq_hold = 0i32
-        return true
-    }
-    false
-}
-
-fn try_upgrade_wall(st: &CityState) -> bool {
-    c := wall_cost(st.wall_lvl)
-    if st.gold >= c {
-        st.gold = st.gold - c
-        st.wall_lvl = st.wall_lvl + 1i32
-        st.wall_max_hp = 260i32 + (st.wall_lvl - 1i32) * 140i32
-        st.wall_hp = st.wall_max_hp
-        st.eq_hold = 0i32
-        return true
-    }
-    false
-}
-
-fn try_upgrade_army(st: &CityState) -> bool {
-    c := army_cost(st.army_lvl)
-    if st.gold >= c {
-        st.gold = st.gold - c
-        st.army_lvl = st.army_lvl + 1i32
-        st.eq_hold = 0i32
-        return true
-    }
-    false
+    c
 }
 
 fn spawn_enemy_slot(x: i32, z: i32, vx: i32, hp: i32, dmg: i32, bounty: i32, kind: i32) {
@@ -292,24 +324,114 @@ fn spawn_bolt_slot(x: i32, z: i32, vx: i32, dmg: i32, ttl: i32) {
     }
 }
 
-fn count_alive_enemies() -> i32 {
-    c: i32 := 0i32
+fn clear_all_enemies() {
     for e in Enemies.Alive {
-        if e.hp > 0i32 {
-            c = c + 1i32
-        }
+        e.hp = 0i32
     }
-    c
 }
 
-fn count_alive_defenders() -> i32 {
-    c: i32 := 0i32
-    for d in Defenders.Alive {
-        if d.hp > 0i32 {
-            c = c + 1i32
+fn start_wave(st: &CityState, w: i32) {
+    st.wave = w
+    if w > st.best_wave {
+        st.best_wave = w
+    }
+    st.wave_to_spawn = 4i32 + w * 2i32
+    if st.wave_to_spawn > 48i32 {
+        st.wave_to_spawn = 48i32
+    }
+    st.wave_spawned = 0i32
+    st.spawn_cd = 2i32
+}
+
+// Build or upgrade a building type inside the city (Part 1 -> feeds Part 2!)
+fn try_build_or_upgrade(st: &CityState, kind: i32) -> bool {
+    target_idx: i32 := -1i32
+    cur_k := get_slot_k(st, st.selected_slot)
+    if cur_k == BLD_EMPTY || cur_k == kind {
+        target_idx = st.selected_slot
+    } else {
+        // Prefer upgrading an existing building of that type, else first empty plot
+        for i in 0..5 {
+            if target_idx < 0i32 && get_slot_k(st, i as i32) == kind {
+                target_idx = i as i32
+            }
+        }
+        if target_idx < 0i32 {
+            for i in 0..5 {
+                if target_idx < 0i32 && get_slot_k(st, i as i32) == BLD_EMPTY {
+                    target_idx = i as i32
+                }
+            }
         }
     }
-    c
+    if target_idx < 0i32 {
+        return false
+    }
+    lvl := get_slot_l(st, target_idx)
+    next_lvl := if get_slot_k(st, target_idx) == BLD_EMPTY { 1i32 } else { lvl + 1i32 }
+    gold_cost := 22i32 + next_lvl * 18i32
+    wood_cost := 10i32 + next_lvl * 10i32
+    if st.gold >= gold_cost && st.wood >= wood_cost {
+        st.gold = st.gold - gold_cost
+        st.wood = st.wood - wood_cost
+        set_slot(st, target_idx, kind, next_lvl)
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+// Recruit a melee Soldier (exits gate to defend the foot of the wall)
+fn try_recruit_soldier(st: &CityState) -> bool {
+    pop_used := count_alive_defenders() + st.archers
+    if pop_used >= pop_capacity(st) {
+        return false
+    }
+    if st.gold >= 18i32 && st.wood >= 8i32 {
+        st.gold = st.gold - 18i32
+        st.wood = st.wood - 8i32
+        forge_l := sum_building_lvls(st, BLD_FORGE)
+        bar_l := sum_building_lvls(st, BLD_BARRACKS)
+        hp := 60i32 + bar_l * 18i32 + forge_l * 24i32
+        dmg := 10i32 + forge_l * 9i32 + bar_l * 3i32
+        dz := (((st.tick * 17i32) % 5i32) - 2i32) * 20000i32
+        spawn_defender_slot(SPAWN_DEF_X, dz, hp, dmg)
+        return true
+    }
+    false
+}
+
+// Recruit a wall Archer (fires flaming arrows from battlements)
+fn try_recruit_archer(st: &CityState) -> bool {
+    pop_used := count_alive_defenders() + st.archers
+    max_arch := 2i32 + sum_building_lvls(st, BLD_BARRACKS) * 2i32
+    if pop_used >= pop_capacity(st) || st.archers >= max_arch {
+        return false
+    }
+    if st.gold >= 20i32 && st.wood >= 14i32 {
+        st.gold = st.gold - 20i32
+        st.wood = st.wood - 14i32
+        st.archers = st.archers + 1i32
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+// Reinforce the Wall using Stone (from Quarries) + Wood (from Lumbermills)
+fn try_upgrade_wall(st: &CityState) -> bool {
+    stone_cost := 16i32 + st.wall_lvl * 12i32
+    wood_cost := 10i32 + st.wall_lvl * 8i32
+    if st.stone >= stone_cost && st.wood >= wood_cost {
+        st.stone = st.stone - stone_cost
+        st.wood = st.wood - wood_cost
+        st.wall_lvl = st.wall_lvl + 1i32
+        st.wall_max_hp = 260i32 + (st.wall_lvl - 1i32) * 180i32
+        st.wall_hp = st.wall_max_hp
+        st.eq_hold = 0i32
+        return true
+    }
+    false
 }
 
 fn step_city_tick(st: &CityState) {
@@ -318,28 +440,37 @@ fn step_city_tick(st: &CityState) {
         st.tower_flash = st.tower_flash - 1i32
     }
 
-    // 1. LEFT SIDE: Farm income (passive gold generation)
-    st.farm_cd = st.farm_cd - 1i32
-    if st.farm_cd <= 0i32 {
-        st.gold = st.gold + 4i32 + st.farm_lvl * 5i32
-        st.farm_cd = 15i32
+    farm_l := sum_building_lvls(st, BLD_FARM)
+    lumber_l := sum_building_lvls(st, BLD_LUMBER)
+    quarry_l := sum_building_lvls(st, BLD_QUARRY)
+    bar_l := sum_building_lvls(st, BLD_BARRACKS)
+    forge_l := sum_building_lvls(st, BLD_FORGE)
+
+    // 1. PART 1 — City Resource Production (Gold, Wood, Stone)
+    st.econ_cd = st.econ_cd - 1i32
+    if st.econ_cd <= 0i32 {
+        st.gold = st.gold + 3i32 + farm_l * 6i32
+        st.wood = st.wood + 2i32 + lumber_l * 6i32
+        st.stone = st.stone + 1i32 + quarry_l * 5i32
+        st.econ_cd = 15i32
     }
 
-    // 2. LEFT SIDE: Barracks spawns defender squads up to cap (2 + army_lvl)
-    max_defs := 2i32 + st.army_lvl
-    if max_defs > 14i32 {
-        max_defs = 14i32
-    }
-    st.def_cd = st.def_cd - 1i32
-    if st.def_cd <= 0i32 && count_alive_defenders() < max_defs {
-        dz := (((st.tick * 17i32) % 5i32) - 2i32) * 20000i32
-        dhp := 55i32 + st.army_lvl * 30i32
-        ddmg := 9i32 + st.army_lvl * 5i32
-        spawn_defender_slot(SPAWN_DEF_X, dz, dhp, ddmg)
-        st.def_cd = 45i32
+    // 2. Auto-recruit troops at the Barracks using real city resources
+    st.recruit_cd = st.recruit_cd - 1i32
+    if st.auto_recruit == 1i32 && st.recruit_cd <= 0i32 {
+        if st.archers < (1i32 + bar_l) && try_recruit_archer(st) {
+            // Archer posted on wall battlements
+        } else {
+            _ := try_recruit_soldier(st)
+        }
+        cd := 50i32 - bar_l * 5i32
+        if cd < 18i32 {
+            cd = 18i32
+        }
+        st.recruit_cd = cd
     }
 
-    // 3. RIGHT SIDE: Spawn enemies for current wave (always marching right -> left)
+    // 3. PART 2 — Spawn incoming enemy wave from the right
     if st.wave_spawned < st.wave_to_spawn {
         st.spawn_cd = st.spawn_cd - 1i32
         if st.spawn_cd <= 0i32 {
@@ -361,9 +492,9 @@ fn step_city_tick(st: &CityState) {
         }
     }
 
-    // 4. CENTER: Watchtower fires bolts at closest alive enemy
-    st.tower_cd = st.tower_cd - 1i32
-    if st.tower_cd <= 0i32 {
+    // 4. Wall Archers fire flaming arrows scaled by Forge + archer count
+    st.archer_cd = st.archer_cd - 1i32
+    if st.archer_cd <= 0i32 && st.archers > 0i32 {
         best_x: i32 := 2000000i32
         best_z: i32 := 0i32
         found: bool := false
@@ -375,18 +506,18 @@ fn step_city_tick(st: &CityState) {
             }
         }
         if found {
-            tdmg := 18i32 + st.tower_lvl * 16i32 + st.tower_lvl * st.tower_lvl * 3i32
-            spawn_bolt_slot(WALL_X, best_z, 38000i32, tdmg, 35i32)
+            admg := 16i32 + st.archers * (12i32 + forge_l * 10i32)
+            spawn_bolt_slot(WALL_X, best_z, 38000i32, admg, 35i32)
             st.tower_flash = 3i32
-            cd := 16i32 - st.tower_lvl
-            if cd < 5i32 {
-                cd = 5i32
+            acd := 18i32 - st.archers
+            if acd < 5i32 {
+                acd = 5i32
             }
-            st.tower_cd = cd
+            st.archer_cd = acd
         }
     }
 
-    // 5. Advance Bolts & apply hits to enemies
+    // 5. Advance Bolts
     for b in Bolts.Flying {
         if b.ttl > 0i32 {
             b.x = b.x + b.vx
@@ -411,7 +542,7 @@ fn step_city_tick(st: &CityState) {
         }
     }
 
-    // 6. Advance Defenders (left -> patrol line) & melee combat
+    // 6. Advance Soldiers defending the wall
     for d in Defenders.Alive {
         if d.hp > 0i32 {
             if d.atk_cd > 0i32 {
@@ -444,7 +575,7 @@ fn step_city_tick(st: &CityState) {
         }
     }
 
-    // 7. Advance Enemies (right -> wall) & attack defenders or wall
+    // 7. Advance Enemies & attack Soldiers / Wall
     for e in Enemies.Alive {
         if e.hp > 0i32 {
             if e.atk_cd > 0i32 {
@@ -485,9 +616,8 @@ fn step_city_tick(st: &CityState) {
         }
     }
 
-    // 8. Equilibrium / Wave Progression Rule
+    // 8. Equilibrium Loop (no punitive Game Over!)
     if st.wall_hp <= 0i32 {
-        // Wall breached -> stabilize on previous equilibrium wave (no punitive Game Over!)
         eq := if st.wave > 1i32 { st.wave - 1i32 } else { 1i32 }
         st.eq_wave = eq
         st.eq_hold = 1i32
@@ -495,24 +625,32 @@ fn step_city_tick(st: &CityState) {
         clear_all_enemies()
         start_wave(st, eq)
     } else if st.wave_spawned >= st.wave_to_spawn && count_alive_enemies() == 0i32 {
-        // Wave cleared!
         st.gold = st.gold + 15i32 + st.wave * 8i32
         if st.eq_hold == 1i32 {
-            // Farming equilibrium wave until player buys an upgrade
             start_wave(st, st.wave)
         } else {
-            // Push to next stronger wave!
-            next_w := st.wave + 1i32
             st.wall_hp = st.wall_hp + st.wall_max_hp / 5i32
             if st.wall_hp > st.wall_max_hp {
                 st.wall_hp = st.wall_max_hp
             }
-            start_wave(st, next_w)
+            start_wave(st, st.wave + 1i32)
         }
     }
 }
 
 fn render_city(st: &CityState, film_slot: i32) {
+    for i in 0..5 {
+        zcd_set_slot(i as i32, get_slot_k(st, i as i32), get_slot_l(st, i as i32))
+    }
+    farm_l := sum_building_lvls(st, BLD_FARM)
+    lumber_l := sum_building_lvls(st, BLD_LUMBER)
+    quarry_l := sum_building_lvls(st, BLD_QUARRY)
+    bar_l := sum_building_lvls(st, BLD_BARRACKS)
+    gold_ps := (3i32 + farm_l * 6i32) * 4i32
+    wood_ps := (2i32 + lumber_l * 6i32) * 4i32
+    stone_ps := (1i32 + quarry_l * 5i32) * 4i32
+    zcd_set_economy(st.selected_slot, st.wood, st.stone, wood_ps, stone_ps, st.archers, pop_capacity(st), st.auto_recruit)
+
     zcd_draw_reset()
     for d in Defenders.Alive {
         if d.hp > 0i32 {
@@ -529,19 +667,18 @@ fn render_city(st: &CityState, film_slot: i32) {
             zcd_draw_push(b.x, b.z, 1i32, 1i32, 3i32)
         }
     }
-    gps := (4i32 + st.farm_lvl * 5i32) * 4i32
     _rc := zcd_render_frame(
         st.wave,
         st.best_wave,
         st.eq_wave,
         st.gold,
-        gps,
+        gold_ps,
         st.wall_hp,
         st.wall_max_hp,
-        st.farm_lvl,
-        st.tower_lvl,
+        farm_l,
+        st.archers,
         st.wall_lvl,
-        st.army_lvl,
+        bar_l,
         count_alive_enemies(),
         count_alive_defenders(),
         st.eq_hold,
@@ -552,23 +689,23 @@ fn render_city(st: &CityState, film_slot: i32) {
     )
 }
 
-fn spend_smart_upgrades(st: &CityState) {
-    // Balanced upgrade loop: Farm -> Tower -> Wall -> Army
-    for _k in 0..8 {
-        bought := false
-        if st.farm_lvl <= st.tower_lvl && try_upgrade_farm(st) {
-            bought = true
-        } else if try_upgrade_tower(st) {
-            bought = true
-        } else if try_upgrade_wall(st) {
-            bought = true
-        } else if try_upgrade_army(st) {
-            bought = true
-        }
-        if !bought {
-            stop
-        }
+fn develop_city_and_army(st: &CityState) {
+    // Fill empty plots with Quarry & Forge first, then upgrade city & wall & archers!
+    if get_slot_k(st, 3i32) == BLD_EMPTY {
+        st.selected_slot = 3i32
+        _ := try_build_or_upgrade(st, BLD_QUARRY)
     }
+    if get_slot_k(st, 4i32) == BLD_EMPTY {
+        st.selected_slot = 4i32
+        _ := try_build_or_upgrade(st, BLD_FORGE)
+    }
+    _ := try_recruit_archer(st)
+    _ := try_upgrade_wall(st)
+    _ := try_build_or_upgrade(st, BLD_LUMBER)
+    _ := try_build_or_upgrade(st, BLD_FARM)
+    _ := try_build_or_upgrade(st, BLD_FORGE)
+    _ := try_build_or_upgrade(st, BLD_QUARRY)
+    _ := try_build_or_upgrade(st, BLD_BARRACKS)
 }
 
 fn cmd_verify_equilibrium() -> i64 {
@@ -578,7 +715,7 @@ fn cmd_verify_equilibrium() -> i64 {
     st := make_initial_city()
     start_wave(&st, 1i32)
 
-    // Phase 1: 1400 ticks WITHOUT upgrades -> reaches natural equilibrium wave & farms gold
+    // Phase 1: Base starting city only (Farm N.1 + Lumber N.1 + Barracks N.1 + 2 empty plots)
     for t in 0..1400 {
         step_city_tick(&st)
         if t == 120 || t == 450 || t == 900 || t == 1399 {
@@ -588,25 +725,29 @@ fn cmd_verify_equilibrium() -> i64 {
     }
     base_best := st.best_wave
     base_eq := st.eq_wave
-    zcd_print_summary(0i32, st.wave, st.best_wave, st.eq_wave, st.gold, st.farm_lvl, st.tower_lvl, st.wall_lvl, st.army_lvl, st.kills)
+    zcd_print_summary(0i32, st.wave, st.best_wave, st.eq_wave, st.gold,
+        sum_building_lvls(&st, BLD_FARM), st.archers, st.wall_lvl,
+        sum_building_lvls(&st, BLD_BARRACKS), st.kills)
 
-    // Phase 2: Spend farmed gold on upgrades & push 1400 ticks further -> must break equilibrium!
-    for t in 0..1400 {
-        if (t % 60) == 0 {
-            spend_smart_upgrades(&st)
+    // Phase 2: Build Quarry + Forge on empty plots, upgrade city, reinforce wall, train archers & soldiers
+    for t in 0..1600 {
+        if (t % 50) == 0 {
+            develop_city_and_army(&st)
         }
         step_city_tick(&st)
-        if t == 200 || t == 550 || t == 950 || t == 1399 {
-            slot: i32 := if t == 200 { 4i32 } else if t == 550 { 5i32 } else if t == 950 { 6i32 } else { 7i32 }
+        if t == 250 || t == 650 || t == 1100 || t == 1599 {
+            slot: i32 := if t == 250 { 4i32 } else if t == 650 { 5i32 } else if t == 1100 { 6i32 } else { 7i32 }
             render_city(&st, slot)
         }
     }
-    zcd_print_summary(1i32, st.wave, st.best_wave, st.eq_wave, st.gold, st.farm_lvl, st.tower_lvl, st.wall_lvl, st.army_lvl, st.kills)
+    zcd_print_summary(1i32, st.wave, st.best_wave, st.eq_wave, st.gold,
+        sum_building_lvls(&st, BLD_FARM), st.archers, st.wall_lvl,
+        sum_building_lvls(&st, BLD_BARRACKS), st.kills)
 
     _s1 := zcd_save_frame_ppm(as_bytes_ptr("/tmp/zc_city_final.ppm"), 22)
     _s2 := zcd_save_filmstrip_ppm(as_bytes_ptr("/tmp/zc_city_filmstrip.ppm"), 26)
 
-    // Render same exact scene state in VOXEL (Minecraft-inspired) style for visual comparison
+    // Render identical state in VOXEL style for side-by-side comparison
     zcd_set_style(1i32)
     st.style = 1i32
     render_city(&st, -1i32)
@@ -614,11 +755,11 @@ fn cmd_verify_equilibrium() -> i64 {
     zcd_set_style(0i32)
     st.style = 0i32
 
-    if base_eq <= 0i32 || st.best_wave <= base_best {
-        out_ln("{\"ok\":false,\"reason\":\"equilibrium_or_upgrade_push_not_observed\"}")
+    if base_eq <= 0i32 || st.best_wave <= base_best || st.s3_k != BLD_QUARRY || st.s4_k != BLD_FORGE {
+        out_ln("{\"ok\":false,\"reason\":\"two_part_economy_or_equilibrium_check_failed\"}")
         return 2
     }
-    out_ln("{\"ok\":true,\"equilibrium_reached\":true,\"upgrades_broke_equilibrium\":true,\"styles\":[\"hd2d\",\"voxel\"],\"captures\":[\"/tmp/zc_city_final.ppm\",\"/tmp/zc_city_voxel.ppm\",\"/tmp/zc_city_filmstrip.ppm\"]}")
+    out_ln("{\"ok\":true,\"two_part_gameplay\":true,\"equilibrium_reached\":true,\"upgrades_broke_equilibrium\":true,\"captures\":[\"/tmp/zc_city_final.ppm\",\"/tmp/zc_city_voxel.ppm\",\"/tmp/zc_city_filmstrip.ppm\"]}")
     0
 }
 
@@ -647,17 +788,30 @@ fn cmd_interactive(init_style: i32) -> i64 {
         if key == 1i32 {
             stop
         } else if key == 2i32 {
-            _ := try_upgrade_farm(&st)
+            _ := try_build_or_upgrade(&st, BLD_FARM)
         } else if key == 3i32 {
-            _ := try_upgrade_tower(&st)
+            _ := try_build_or_upgrade(&st, BLD_LUMBER)
         } else if key == 4i32 {
-            _ := try_upgrade_wall(&st)
+            _ := try_build_or_upgrade(&st, BLD_QUARRY)
         } else if key == 5i32 {
-            _ := try_upgrade_army(&st)
+            _ := try_build_or_upgrade(&st, BLD_BARRACKS)
+        } else if key == 10i32 {
+            _ := try_build_or_upgrade(&st, BLD_FORGE)
+        } else if key == 11i32 {
+            _ := try_recruit_soldier(&st)
+        } else if key == 12i32 {
+            _ := try_recruit_archer(&st)
+        } else if key == 13i32 {
+            _ := try_upgrade_wall(&st)
+        } else if key == 14i32 {
+            st.selected_slot = (st.selected_slot + 4i32) % 5i32
+        } else if key == 15i32 {
+            st.selected_slot = (st.selected_slot + 1i32) % 5i32
+        } else if key == 16i32 {
+            st.auto_recruit = if st.auto_recruit == 1i32 { 0i32 } else { 1i32 }
         } else if key == 6i32 {
             st.tier = (st.tier + 1i32) % 5i32
         } else if key == 7i32 {
-            // Time-Travel Rewind to last checkpoint!
             Enemies.restore(snap_e)
             Defenders.restore(snap_d)
             Bolts.restore(snap_b)
@@ -708,8 +862,6 @@ fn main() -> i64 {
                     init_style = zcd_parse_style(as_bytes_ptr(val_buf[0..vlen]), vlen)
                 }
                 i = i + 2i32
-            } else if bytes_eq(a, "--play") {
-                i = i + 1i32
             } else {
                 i = i + 1i32
             }

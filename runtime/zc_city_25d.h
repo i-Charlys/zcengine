@@ -35,6 +35,14 @@ extern "C" {
 #define ZC_CITY_BLOOM_PIXELS (ZC_CITY_BLOOM_W * ZC_CITY_BLOOM_H)
 #define ZC_CITY_MAX_DRAW_ENTS 384U
 #define ZC_CITY_MAX_LIGHTS 16U
+#define ZC_CITY_NUM_SLOTS 5
+
+#define ZC_BLD_EMPTY 0
+#define ZC_BLD_FARM 1
+#define ZC_BLD_LUMBER 2
+#define ZC_BLD_QUARRY 3
+#define ZC_BLD_BARRACKS 4
+#define ZC_BLD_FORGE 5
 
 #define ZC_CITY_ENT_ENEMY 0U
 #define ZC_CITY_ENT_ELITE 1U
@@ -68,7 +76,11 @@ typedef struct ZcCityHudState {
     int32_t best_wave;
     int32_t equilibrium_wave;
     int32_t gold;
+    int32_t wood;
+    int32_t stone;
     int32_t gold_per_sec;
+    int32_t wood_per_sec;
+    int32_t stone_per_sec;
     int32_t wall_hp;
     int32_t wall_max_hp;
     int32_t farm_lvl;
@@ -77,11 +89,17 @@ typedef struct ZcCityHudState {
     int32_t army_lvl;
     int32_t enemies_alive;
     int32_t defenders_alive;
+    int32_t archers_count;
+    int32_t pop_max;
+    int32_t auto_recruit;
     int32_t equilibrium_hold;
     int32_t tick;
     int32_t tier;
     int32_t style; /* ZC_STYLE_HD2D or ZC_STYLE_VOXEL */
     int32_t tower_fire_flash;
+    int32_t selected_slot;
+    int32_t slot_kind[ZC_CITY_NUM_SLOTS];
+    int32_t slot_lvl[ZC_CITY_NUM_SLOTS];
 } ZcCityHudState;
 
 typedef struct ZcCityRenderer {
@@ -641,6 +659,138 @@ static inline void zc_gbuf_draw_unit(ZcCityRenderer *r, const ZcCityDrawEnt *e,
 }
 
 /* =========================================================================
+ * 5 Buildable City Plots Inside the Wall (Left Side Economy)
+ * ========================================================================= */
+
+static inline int32_t zc_city_plot_cx(int32_t idx, uint32_t w) {
+    /* Evenly distribute 5 plots across left city district x in [-8.7 .. -1.9] */
+    int32_t world_x = -570000 + idx * 108000;
+    return zc_city_world_to_sx(world_x, w);
+}
+
+static inline void zc_gbuf_draw_city_plot(ZcCityRenderer *r, int32_t cx, int32_t base_y,
+                                          int32_t unit, int32_t kind, int32_t lvl,
+                                          int32_t tick, bool is_voxel) {
+    int32_t bw = unit * 3 + 4;
+    int32_t x0 = cx - bw / 2;
+    int32_t extra = (lvl > 4 ? 3 : (lvl > 0 ? lvl - 1 : 0)) * (unit / 4);
+
+    if (kind == ZC_BLD_EMPTY) {
+        /* Cleared dirt pad with 4 wooden corner stakes ready to build */
+        zc_gbuf_wood(r, x0 + 2, base_y - 6, x0 + bw - 2, base_y + 2, 4, 118u, 96u, 62u);
+        zc_gbuf_fill_rect(r, x0 + 4, base_y - 16, x0 + 7, base_y, 136u, 96u, 56u, 0, 0, 210u, 0u, 0, 0, 0);
+        zc_gbuf_fill_rect(r, x0 + bw - 7, base_y - 16, x0 + bw - 4, base_y, 136u, 96u, 56u, 0, 0, 210u, 0u, 0, 0, 0);
+        return;
+    }
+
+    if (kind == ZC_BLD_FARM) {
+        /* Wooden barn + shingled red roof + animated golden wheat plot right in front */
+        int32_t bh = unit * 2 + extra;
+        int32_t top = base_y - bh;
+        zc_gbuf_wood(r, x0 + 2, top, x0 + bw - 2, base_y, 5, 162u, 74u, 52u);
+        zc_gbuf_roof(r, x0 - 2, top, bw + 4, unit + 4, unit / 2, 182u, 56u, 44u);
+        zc_gbuf_fill_rect(r, cx - 5, base_y - unit, cx + 5, base_y, 68u, 42u, 28u, 0, 0, 230u, 0u, 0, 0, 0);
+        zc_gbuf_torch(r, x0 + 6, top + 6, tick, 11, 108.0f, is_voxel);
+        /* Waving golden wheat field right below road curb (computed separately below) */
+        return;
+    }
+
+    if (kind == ZC_BLD_LUMBER) {
+        /* Timber sawmill + green roof + stacked cut logs + spinning saw glint */
+        int32_t bh = unit * 2 + extra;
+        int32_t top = base_y - bh;
+        zc_gbuf_wood(r, x0, top, x0 + bw, base_y, 5, 128u, 92u, 54u);
+        zc_gbuf_roof(r, x0 - 3, top, bw + 6, unit + 2, unit / 2, 68u, 118u, 62u);
+        /* Stacked logs in front */
+        for (int32_t row = 0; row < 2; row++) {
+            for (int32_t l = 0; l < 3 - row; l++) {
+                int32_t lx = x0 + 6 + l * 10 + row * 5;
+                int32_t ly = base_y - 4 - row * 6;
+                zc_gbuf_circle_emi(r, lx, ly, 4, 184u, 134u, 82u, 0, 0, 0);
+                zc_gbuf_circle_emi(r, lx, ly, 2, 138u, 92u, 48u, 0, 0, 0);
+            }
+        }
+        /* Metallic sawblade */
+        zc_gbuf_circle_emi(r, x0 + bw - 8, base_y - 10, 5, 198u, 208u, 224u, 24, 28, 36);
+        zc_gbuf_torch(r, x0 + 4, top + 6, tick, 23, 100.0f, is_voxel);
+        return;
+    }
+
+    if (kind == ZC_BLD_QUARRY) {
+        /* Stone masonry workshop + crane beam + stacked dressed stone blocks */
+        int32_t bh = unit * 2 + extra;
+        int32_t top = base_y - bh;
+        zc_gbuf_stone_bricks(r, x0, top, x0 + bw, base_y, unit, 6, 128u, 134u, 146u, is_voxel);
+        zc_gbuf_stone_bricks(r, x0 + 2, top - 6, x0 + bw - 2, top, 8, 4, 148u, 154u, 166u, is_voxel);
+        /* Wooden crane arm rising above quarry */
+        zc_gbuf_fill_rect(r, cx + 6, top - unit - 8, cx + 9, top, 124u, 86u, 48u, 0, 0, 210u, 0u, 0, 0, 0);
+        zc_gbuf_fill_rect(r, cx - 8, top - unit - 8, cx + 10, top - unit - 5, 138u, 98u, 56u, 0, 0, 210u, 0u, 0, 0, 0);
+        zc_gbuf_fill_rect(r, cx - 7, top - unit - 5, cx - 6, top - 6, 180u, 184u, 192u, 0, 0, 120u, 180u, 0, 0, 0);
+        /* Cut stone pile */
+        zc_gbuf_stone_bricks(r, x0 + 4, base_y - 10, x0 + 24, base_y, 9, 5, 166u, 174u, 188u, is_voxel);
+        zc_gbuf_torch(r, x0 + bw - 6, top + 6, tick, 37, 108.0f, is_voxel);
+        return;
+    }
+
+    if (kind == ZC_BLD_BARRACKS) {
+        /* Stone base + half-timbered upper + blue pitched roof + shield crest */
+        int32_t bh = unit * 3 + extra;
+        int32_t top = base_y - bh;
+        zc_gbuf_stone_bricks(r, x0, base_y - unit, x0 + bw, base_y, unit, 6, 134u, 140u, 152u, is_voxel);
+        zc_gbuf_wood(r, x0, top, x0 + bw, base_y - unit, 6, 198u, 184u, 156u);
+        zc_gbuf_border(r, x0, top, x0 + bw, base_y - unit, 84u, 56u, 36u, 210u, 0u);
+        zc_gbuf_roof(r, x0 - 4, top, bw + 8, unit + unit / 2, unit / 2, 52u, 108u, 188u);
+        zc_gbuf_fill_rect(r, cx - 5, top + 4, cx + 5, top + 14, 52u, 136u, 236u, 0, -24, 90u, 180u, 0, 0, 0);
+        zc_gbuf_border(r, cx - 5, top + 4, cx + 5, top + 14, 224u, 236u, 250u, 64u, 235u);
+        zc_gbuf_wood(r, cx - 6, base_y - unit + 2, cx + 6, base_y, 5, 92u, 58u, 34u);
+        zc_gbuf_torch(r, x0 + bw - 5, base_y - unit - 2, tick, 43, 128.0f, is_voxel);
+        return;
+    }
+
+    if (kind == ZC_BLD_FORGE) {
+        /* Dark masonry smithy + chimney + blazing HDR furnace hearth + metallic anvil */
+        int32_t bh = unit * 2 + unit / 2 + extra;
+        int32_t top = base_y - bh;
+        zc_gbuf_stone_bricks(r, x0, top, x0 + bw, base_y, unit, 6, 86u, 82u, 94u, is_voxel);
+        /* Chimney */
+        zc_gbuf_stone_bricks(r, x0 + bw - 14, top - unit - 6, x0 + bw - 2, top, 6, 5, 72u, 68u, 78u, is_voxel);
+        /* Glowing forge furnace arch */
+        int32_t flk = ((tick / 3) & 3);
+        zc_gbuf_fill_rect(r, cx - 9, base_y - 16, cx + 9, base_y - 2, 255u, 118u, 28u, 0, 0, 120u, 0u, 255u, 128u, 24u);
+        zc_gbuf_fill_rect(r, cx - 5, base_y - 12 - (flk & 1), cx + 5, base_y - 2, 255u, 236u, 112u, 0, 0, 120u, 0u, 255u, 224u, 84u);
+        /* Steel anvil */
+        zc_gbuf_fill_rect(r, x0 + 4, base_y - 7, x0 + 16, base_y - 4, 154u, 164u, 184u, 0, -40, 48u, 240u, 0, 0, 0);
+        zc_gbuf_fill_rect(r, x0 + 7, base_y - 4, x0 + 13, base_y, 112u, 118u, 134u, 0, 0, 72u, 230u, 0, 0, 0);
+        if (!is_voxel) {
+            zc_city_add_light(r, (float)cx, (float)(base_y - 10), 42.0f, 160.0f, 1.0f, 0.45f, 0.12f, 2.0f + 0.18f * (float)flk);
+        }
+        return;
+    }
+}
+
+/* Archer perched on the wall battlements facing RIGHT -> firing flaming arrows */
+static inline void zc_gbuf_draw_wall_archer(ZcCityRenderer *r, int32_t ax, int32_t foot_y,
+                                            int32_t unit, bool firing, bool is_voxel) {
+    int32_t sc = unit * 4 / 5;
+    if (sc < 6) sc = 6;
+    int32_t body_y = foot_y - sc - sc / 2;
+    int32_t head_y = body_y - sc * 2 / 3;
+    zc_gbuf_fill_rect(r, ax - 3, foot_y - sc / 2, ax + 3, foot_y, 44u, 52u, 62u, 0, 0, 200u, 0u, 0, 0, 0);
+    zc_gbuf_fill_rect(r, ax - 4, body_y, ax + 4, body_y + sc, 48u, 148u, 88u, 0, -24, 175u, 40u, 0, 0, 0);
+    zc_gbuf_fill_rect(r, ax - 3, head_y, ax + 3, body_y, 198u, 186u, 164u, 0, -32, 160u, 80u, 0, 0, 0);
+    /* Green archer hood */
+    zc_gbuf_fill_rect(r, ax - 4, head_y - 2, ax + 3, head_y + 2, 36u, 128u, 72u, 0, -40, 190u, 0u, 0, 0, 0);
+    /* Wooden bow facing right */
+    zc_gbuf_fill_rect(r, ax + 5, body_y - 2, ax + 7, body_y + sc - 1, 164u, 112u, 58u, 24, 0, 200u, 0u, 0, 0, 0);
+    if (firing) {
+        zc_gbuf_put(r, ax + 10, body_y + 2, 255u, 232u, 112u, 0, 0, 128u, 0u, 255u, 212u, 72u);
+        if (!is_voxel) {
+            zc_city_add_light(r, (float)(ax + 10), (float)(body_y + 2), 36.0f, 80.0f, 1.0f, 0.72f, 0.25f, 1.15f);
+        }
+    }
+}
+
+/* =========================================================================
  * Main Multi-Pass HD-2D / Voxel Renderer
  * ========================================================================= */
 
@@ -784,78 +934,27 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
 
     int32_t base_y = (int32_t)(h * 64u / 100u);
 
-    /* CITADELLE (left stone masonry keep + glowing windows + torches + flag) */
-    int32_t keep_x = zc_city_world_to_sx(-9 * 65536, w);
-    int32_t keep_w = unit * 4 + unit / 2;
-    int32_t keep_h = unit * 6;
-    int32_t keep_top = base_y - keep_h;
-    zc_gbuf_stone_bricks(r, keep_x, keep_top, keep_x + keep_w, base_y, unit, unit / 2 + 2, 134u, 144u, 166u, is_voxel);
-    zc_gbuf_stone_bricks(r, keep_x + keep_w + 1, keep_top + 2, keep_x + keep_w + unit, base_y - 2, unit / 2 + 2, unit / 2 + 2, 92u, 100u, 120u, is_voxel);
-    for (int32_t c = 0; c < 4; c++) {
-        int32_t cx = keep_x + c * (keep_w / 4) + 2;
-        zc_gbuf_stone_bricks(r, cx, keep_top - unit / 2, cx + unit - 2, keep_top, unit / 2, 4, 152u, 162u, 184u, is_voxel);
-    }
-    /* Emissive warm torch-lit windows */
-    zc_gbuf_fill_rect(r, keep_x + unit, keep_top + unit, keep_x + unit + 8, keep_top + unit + 12,
-                      255u, 224u, 128u, 0, 0, 90u, 0u, 255u, 182u, 64u);
-    zc_gbuf_fill_rect(r, keep_x + keep_w - unit - 8, keep_top + unit, keep_x + keep_w - unit, keep_top + unit + 12,
-                      255u, 224u, 128u, 0, 0, 90u, 0u, 255u, 182u, 64u);
-    if (!is_voxel) {
-        zc_city_add_light(r, (float)(keep_x + keep_w / 2), (float)(keep_top + unit + 6), 54.0f, 128.0f, 1.0f, 0.65f, 0.25f, 1.15f);
-    }
-    zc_gbuf_wood(r, keep_x + keep_w / 2 - unit / 2, base_y - unit * 2, keep_x + keep_w / 2 + unit / 2, base_y, 5, 112u, 72u, 40u);
-    zc_gbuf_border(r, keep_x + keep_w / 2 - unit / 2, base_y - unit * 2, keep_x + keep_w / 2 + unit / 2, base_y, 52u, 48u, 52u, 140u, 180u);
-    zc_gbuf_torch(r, keep_x + keep_w / 2 - unit, base_y - unit * 2, hud->tick, 1, 130.0f, is_voxel);
-    zc_gbuf_torch(r, keep_x + keep_w / 2 + unit, base_y - unit * 2, hud->tick, 3, 130.0f, is_voxel);
-    /* Flagpole & waving banner */
-    int32_t flag_x = keep_x + keep_w / 2;
-    zc_gbuf_fill_rect(r, flag_x, keep_top - unit * 2 - 4, flag_x + 2, keep_top - 1, 182u, 156u, 114u, 0, 0, 160u, 40u, 0, 0, 0);
-    int32_t wave = ((hud->tick / 6) & 1) ? 2 : -1;
-    zc_gbuf_fill_rect(r, flag_x + 3, keep_top - unit * 2 - 3 + wave, flag_x + unit * 2, keep_top - unit - 4 + wave,
-                      52u, 198u, 248u, 0, -24, 190u, 0u, 16u, 58u, 88u);
-    zc_gbuf_fill_rect(r, flag_x + 3, keep_top - unit * 2 + 2 + wave, flag_x + unit * 2, keep_top - unit * 2 + 4 + wave,
-                      240u, 248u, 255u, 0, -24, 190u, 0u, 48u, 56u, 72u);
-
-    /* FERMES (barn + shingled roof + animated golden wheat plots on green grass below road) */
-    int32_t farm_anchor_x = zc_city_world_to_sx(-6 * 65536, w);
-    int32_t barn_w = unit * 3, barn_h = unit * 2;
-    int32_t barn_top = base_y - barn_h - unit / 2;
-    zc_gbuf_wood(r, farm_anchor_x - unit, barn_top, farm_anchor_x - unit + barn_w, barn_top + barn_h, 5, 162u, 74u, 52u);
-    zc_gbuf_roof(r, farm_anchor_x - unit - 4, barn_top, barn_w + 8, unit + 4, unit / 2 + 2, 182u, 56u, 44u);
-    zc_gbuf_fill_rect(r, farm_anchor_x - 2, barn_top + unit, farm_anchor_x + unit - 2, barn_top + barn_h, 68u, 42u, 28u, 0, 0, 230u, 0u, 0, 0, 0);
-    zc_gbuf_torch(r, farm_anchor_x - unit + 4, barn_top + unit, hud->tick, 5, 118.0f, is_voxel);
-
-    int32_t farm_plots = hud->farm_lvl > 5 ? 5 : (hud->farm_lvl < 1 ? 1 : hud->farm_lvl);
-    for (int32_t f = 0; f < farm_plots; f++) {
-        int32_t fx = zc_city_world_to_sx((-9 + f) * 65536 + (f * 26000), w);
-        int32_t fy = road_y1 + 5;
-        int32_t fw = unit * 2 + 6, fh = unit - 2;
-        if (fy + fh >= water_y - 2) fy = water_y - fh - 4;
-        zc_gbuf_wood(r, fx, fy, fx + fw, fy + fh, 4, 96u, 68u, 36u);
-        int32_t sway = ((hud->tick / 8 + f) & 1) ? 1 : -1;
-        for (int32_t sx_w = fx + 2; sx_w < fx + fw - 1; sx_w += 3) {
-            uint8_t wr = (uint8_t)(224u + (zc_city_hash2d(sx_w, f) & 31u));
-            zc_gbuf_fill_rect(r, sx_w + sway, fy - 4, sx_w + sway + 1, fy + fh - 3, wr, 192u, 52u, -24, -40, 200u, 10u, 24u, 18u, 0u);
-        }
-        if (((hud->tick / 6 + f) & 3) == 0) {
-            zc_gbuf_fill_rect(r, fx + fw / 2, fy - 9, fx + fw / 2 + 3, fy - 6, 255u, 242u, 128u, 0, 0, 128u, 0u, 255u, 224u, 80u);
+    /* LEFT SIDE — 5 BUILDABLE CITY PLOTS INSIDE THE WALL */
+    for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
+        int32_t pcx = zc_city_plot_cx(si, w);
+        zc_gbuf_draw_city_plot(r, pcx, base_y, unit, hud->slot_kind[si], hud->slot_lvl[si], hud->tick, is_voxel);
+        /* Farm plots draw animated golden wheat bed cleanly on grass below cobblestone road */
+        if (hud->slot_kind[si] == ZC_BLD_FARM) {
+            int32_t fw = unit * 2 + 12, fh = unit - 2;
+            int32_t fx = pcx - fw / 2;
+            int32_t fy = road_y1 + 5;
+            if (fy + fh >= water_y - 2) fy = water_y - fh - 4;
+            zc_gbuf_wood(r, fx, fy, fx + fw, fy + fh, 4, 96u, 68u, 36u);
+            int32_t sway = ((hud->tick / 8 + si) & 1) ? 1 : -1;
+            for (int32_t sx_w = fx + 2; sx_w < fx + fw - 1; sx_w += 3) {
+                uint8_t wr = (uint8_t)(224u + (zc_city_hash2d(sx_w, si) & 31u));
+                zc_gbuf_fill_rect(r, sx_w + sway, fy - 4, sx_w + sway + 1, fy + fh - 3, wr, 192u, 52u, -24, -40, 200u, 10u, 24u, 18u, 0u);
+            }
+            if (((hud->tick / 6 + si) & 3) == 0) {
+                zc_gbuf_fill_rect(r, pcx - 2, fy - 9, pcx + 2, fy - 6, 255u, 242u, 128u, 0, 0, 128u, 0u, 255u, 224u, 80u);
+            }
         }
     }
-
-    /* CASERNE (stone base + half-timbered upper + blue roof + crest + torches) */
-    int32_t bar_x = zc_city_world_to_sx(-3 * 65536 - 16384, w);
-    int32_t bar_w = unit * 3 + 4;
-    int32_t bar_h = unit * (3 + (hud->army_lvl > 3 ? 2 : 1));
-    int32_t bar_top = base_y - bar_h + unit;
-    zc_gbuf_stone_bricks(r, bar_x, base_y - unit, bar_x + bar_w, base_y + unit, unit, 6, 134u, 140u, 152u, is_voxel);
-    zc_gbuf_wood(r, bar_x, bar_top, bar_x + bar_w, base_y - unit, 6, 198u, 184u, 156u);
-    zc_gbuf_border(r, bar_x, bar_top, bar_x + bar_w, base_y - unit, 84u, 56u, 36u, 210u, 0u);
-    zc_gbuf_stone_bricks(r, bar_x + bar_w + 1, bar_top + 4, bar_x + bar_w + unit, base_y + unit - 2, 8, 6, 98u, 106u, 122u, is_voxel);
-    zc_gbuf_roof(r, bar_x - 4, bar_top, bar_w + 8, unit + unit / 2, unit, 52u, 108u, 188u);
-    zc_gbuf_fill_rect(r, bar_x + bar_w / 2 - 5, bar_top + 4, bar_x + bar_w / 2 + 5, bar_top + 14, 52u, 136u, 236u, 0, -24, 90u, 180u, 0, 0, 0);
-    zc_gbuf_border(r, bar_x + bar_w / 2 - 5, bar_top + 4, bar_x + bar_w / 2 + 5, bar_top + 14, 224u, 236u, 250u, 64u, 235u);
-    zc_gbuf_wood(r, bar_x + bar_w / 2 - 7, base_y - 4, bar_x + bar_w / 2 + 7, base_y + unit, 5, 92u, 58u, 34u);
-    zc_gbuf_torch(r, bar_x + bar_w - 6, base_y - 2, hud->tick, 7, 138.0f, is_voxel);
 
     /* REMPART & TOUR (stone masonry + iron portcullis + hoarding + slate roof + muzzle flash) */
     int32_t wall_w = unit * 2 + 8;
@@ -888,6 +987,14 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
         }
     } else {
         zc_gbuf_fill_rect(r, tw_x0 + tw_w / 2 - 2, tw_top + unit + 4, tw_x0 + tw_w / 2 + 2, tw_top + unit * 2, 24u, 28u, 40u, 0, 0, 220u, 0u, 0, 0, 0);
+    }
+
+    /* Draw Archers physically perched on top of the wall battlements */
+    int32_t draw_archers = hud->archers_count > 4 ? 4 : hud->archers_count;
+    for (int32_t ai = 0; ai < draw_archers; ai++) {
+        int32_t ax = wall_x0 + 10 + (ai % 2) * 18;
+        int32_t ay = wall_top - (ai / 2) * (unit * 2);
+        zc_gbuf_draw_wall_archer(r, ax, ay, unit, hud->tower_fire_flash > 0 && ai == 0, is_voxel);
     }
 
     /* Entities sorted back-to-front by Z */
@@ -1152,16 +1259,38 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     }
 
     /* === PASS 6: CRISP POST-TONEMAP HUD, HEALTH BARS & NAME BADGES === */
-    zc_city_draw_badge(r->fb_rgb, w, h, keep_x + keep_w / 2, keep_top - unit * 2 - 8,
-                       "CITADELLE", 224u, 244u, 255u, 64u, 196u, 236u);
-    char farm_lbl[32];
-    snprintf(farm_lbl, sizeof(farm_lbl), "FERMES N.%d", hud->farm_lvl);
-    zc_city_draw_badge(r->fb_rgb, w, h, farm_anchor_x + unit, barn_top - unit - 10,
-                       farm_lbl, 255u, 236u, 148u, 218u, 178u, 52u);
-    char bar_lbl[32];
-    snprintf(bar_lbl, sizeof(bar_lbl), "CASERNE N.%d", hud->army_lvl);
-    zc_city_draw_badge(r->fb_rgb, w, h, bar_x + bar_w / 2, bar_top - unit - unit / 2 - 4,
-                       bar_lbl, 168u, 224u, 255u, 64u, 148u, 228u);
+    /* 5 City Plot Badges + Golden Selection Frame */
+    static const char *k_bld_names[6] = {"LIBRE", "FERME", "SCIERIE", "CARR.", "CASERNE", "FORGE"};
+    static const uint8_t k_bld_col[6][3] = {
+        {148, 158, 174}, {228, 188, 64}, {112, 204, 108},
+        {178, 192, 212}, {88, 178, 248}, {255, 138, 52}
+    };
+    for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
+        int32_t pcx = zc_city_plot_cx(si, w);
+        int32_t k = hud->slot_kind[si];
+        if (k < 0 || k > 5) k = 0;
+        int32_t lv = hud->slot_lvl[si];
+        int32_t bw_p = unit * 3 + 4;
+        if (si == hud->selected_slot) {
+            zc_ldr_border(r->fb_rgb, w, h, pcx - bw_p / 2 - 3, base_y - unit * 4,
+                          pcx + bw_p / 2 + 3, base_y + 4, 255u, 224u, 88u);
+        }
+        char plbl[32];
+        if (k == ZC_BLD_EMPTY) {
+            snprintf(plbl, sizeof(plbl), "LIBRE");
+        } else {
+            snprintf(plbl, sizeof(plbl), "%s N.%d", k_bld_names[k], lv);
+        }
+        /* Stagger badge heights cleanly above every roof peak so adjacent badges NEVER collide */
+        int32_t by = (k == ZC_BLD_BARRACKS) ? (base_y - unit * 5 - 12) :
+                     ((si & 1) ? (base_y - unit * 4 - 22) : (base_y - unit * 4 - 6));
+        zc_city_draw_badge(r->fb_rgb, w, h, pcx, by, plbl,
+                           240u, 246u, 255u, k_bld_col[k][0], k_bld_col[k][1], k_bld_col[k][2]);
+    }
+
+    /* Two-Zone Divider Badges — placed cleanly in open sky above all building labels */
+    zc_city_draw_badge(r->fb_rgb, w, h, wall_sx / 2 - 12, horizon_y - 108,
+                       "VILLE (RESSOURCES)", 255u, 232u, 148u, 218u, 178u, 64u);
     zc_city_draw_badge(r->fb_rgb, w, h, wall_sx - wall_w / 2, base_y + unit * 3 + 4,
                        "REMPART", 220u, 228u, 240u, 148u, 158u, 176u);
 
@@ -1178,7 +1307,7 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
         badge_y = by - 4;
     }
     char tw_lbl[32];
-    snprintf(tw_lbl, sizeof(tw_lbl), "TOUR N.%d", hud->tower_lvl);
+    snprintf(tw_lbl, sizeof(tw_lbl), "MUR N.%d ARCH:%d", hud->wall_lvl, hud->archers_count);
     zc_city_draw_badge(r->fb_rgb, w, h, wall_sx - tw_w / 2, badge_y,
                        tw_lbl, 255u, 232u, 148u, 232u, 184u, 72u);
 
@@ -1220,25 +1349,31 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
                            "ENNEMIS", 255u, 178u, 178u, 224u, 68u, 68u);
     }
 
-    int32_t sc = (w >= 900u) ? 2 : 1;
-    int32_t top_h = 7 * sc + 10;
-    zc_ldr_fill_rect_alpha(r->fb_rgb, w, h, 0, 0, (int32_t)w - 1, top_h, 8u, 12u, 22u, 224u);
+    int32_t sc = 1;
+    int32_t top_h = 22;
+    zc_ldr_fill_rect_alpha(r->fb_rgb, w, h, 0, 0, (int32_t)w - 1, top_h, 8u, 12u, 22u, 228u);
     zc_ldr_fill_rect(r->fb_rgb, w, h, 0, top_h, (int32_t)w - 1, top_h, 64u, 148u, 212u);
-    char line1[160];
-    snprintf(line1, sizeof(line1), "VAGUE:%d  RECORD:%d  EQ:%d  OR:%d (+%d/S)  MUR:%d/%d  ENN:%d",
+    char line1[200];
+    snprintf(line1, sizeof(line1),
+             "VAGUE:%d REC:%d EQ:%d  |  OR:%d(+%d) BOIS:%d(+%d) PIERRE:%d(+%d)  |  POP:%d/%d MUR:%d/%d ENN:%d",
              hud->wave, hud->best_wave, hud->equilibrium_wave,
-             hud->gold, hud->gold_per_sec, hud->wall_hp, hud->wall_max_hp, hud->enemies_alive);
-    zc_city_draw_text(r->fb_rgb, w, h, 10, 5, sc, line1, 228u, 244u, 255u);
+             hud->gold, hud->gold_per_sec,
+             hud->wood, hud->wood_per_sec,
+             hud->stone, hud->stone_per_sec,
+             hud->defenders_alive + hud->archers_count, hud->pop_max,
+             hud->wall_hp, hud->wall_max_hp, hud->enemies_alive);
+    zc_city_draw_text(r->fb_rgb, w, h, 8, 7, sc, line1, 228u, 244u, 255u);
 
-    int32_t bot_h = 7 * sc + 10;
+    int32_t bot_h = 22;
     int32_t bot_y = (int32_t)h - bot_h;
-    zc_ldr_fill_rect_alpha(r->fb_rgb, w, h, 0, bot_y, (int32_t)w - 1, (int32_t)h - 1, 8u, 12u, 22u, 224u);
+    zc_ldr_fill_rect_alpha(r->fb_rgb, w, h, 0, bot_y, (int32_t)w - 1, (int32_t)h - 1, 8u, 12u, 22u, 228u);
     zc_ldr_fill_rect(r->fb_rgb, w, h, 0, bot_y, (int32_t)w - 1, bot_y, 218u, 168u, 64u);
-    char line2[160];
-    snprintf(line2, sizeof(line2), "[1]FERME:%d [2]TOUR:%d [3]MUR:%d [4]ARMEE:%d [S]%s [Q]%s [R]REWIND",
-             hud->farm_lvl, hud->tower_lvl, hud->wall_lvl, hud->army_lvl,
+    char line2[200];
+    snprintf(line2, sizeof(line2),
+             "VILLE:[A/D]PLOT [1]FERME [2]SCIE [3]CARR [4]CAS [5]FORGE  |  MUR:[6]SOLD [7]ARCH [8]MUR [T]AUTO:%s [S]%s [Q]%s",
+             hud->auto_recruit ? "ON" : "OFF",
              zc_city_style_name(hud->style), zc_eng_tier_name(tier));
-    zc_city_draw_text(r->fb_rgb, w, h, 8, bot_y + 5, sc, line2, 252u, 220u, 112u);
+    zc_city_draw_text(r->fb_rgb, w, h, 8, bot_y + 7, sc, line2, 252u, 220u, 112u);
 
     r->last_fnv1a = zc_eng_fnv1a_update(zc_eng_fnv1a_init(), r->fb_rgb, (size_t)w * (size_t)h * 3u);
     r->last_frame_ns = zc_eng_now_ns() - t0;

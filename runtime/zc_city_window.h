@@ -4,9 +4,17 @@
  * Strictly ISO C11, ZERO link-time SDL headers/libs required:
  *   - Dynamically loads `libSDL2-2.0.so.0` (Linux/CachyOS), `libSDL2-2.0.0.dylib` (macOS),
  *     or `SDL2.dll` (Windows) at runtime
- *   - Presents RGB8 software-rendered 2.5D frames via SDL_UpdateTexture + SDL_RenderCopy
- *   - Returns clean keyboard action codes (1=Farm, 2=Tower, 3=Wall, 4=Army, Q=Tier, R=Rewind, ESC=Quit)
- *   - Gracefully reports unavailable on headless servers so CLI/MCP/headless modes always work
+ *   - Keyboard codes:
+ *       * LEFT/RIGHT (or A/D): select city plot 0..4 inside the wall
+ *       * 1..5: build/upgrade Farm, Lumbermill, Quarry, Barracks, Forge
+ *       * 6: recruit Soldier (melee front line)
+ *       * 7: recruit Archer (perched on wall battlements)
+ *       * 8: reinforce/repair Wall (Stone + Wood)
+ *       * T: toggle Auto-Recruit ON/OFF
+ *       * S: toggle HD-2D <-> VOXEL (Minecraft style)
+ *       * Q: cycle quality tier (ultra -> potato)
+ *       * R: Time-Travel rewind
+ *       * SPACE: pause, ESC: quit
  */
 
 #ifndef ZC_CITY_WINDOW_H
@@ -40,6 +48,13 @@ extern "C" {
 #define ZC_WIN_KEY_R 7
 #define ZC_WIN_KEY_SPACE 8
 #define ZC_WIN_KEY_S 9
+#define ZC_WIN_KEY_5 10
+#define ZC_WIN_KEY_6 11
+#define ZC_WIN_KEY_7 12
+#define ZC_WIN_KEY_8 13
+#define ZC_WIN_KEY_LEFT 14
+#define ZC_WIN_KEY_RIGHT 15
+#define ZC_WIN_KEY_T 16
 
 /* Minimal SDL2 ABI constants */
 #define ZC_SDL_INIT_VIDEO 0x00000020u
@@ -51,6 +66,8 @@ extern "C" {
 #define ZC_SDL_TEXTUREACCESS_STREAMING 1
 #define ZC_SDL_QUIT 0x100u
 #define ZC_SDL_KEYDOWN 0x300u
+#define ZC_SDLK_RIGHT 1073741903
+#define ZC_SDLK_LEFT 1073741904
 
 typedef struct ZcSdlWindow ZcSdlWindow;
 typedef struct ZcSdlRenderer ZcSdlRenderer;
@@ -183,17 +200,23 @@ static inline int32_t zc_city_window_poll_key(ZcCityWindow *w) {
     while (w->fn_poll(&ev) != 0) {
         if (ev.type == ZC_SDL_QUIT) return ZC_WIN_KEY_QUIT;
         if (ev.type == ZC_SDL_KEYDOWN) {
-            /* SDL_KeyboardEvent.keysym.sym sits at offset 20 in SDL2 ABI */
             int32_t sym = 0;
             memcpy(&sym, ((const uint8_t *)&ev) + 20u, sizeof(sym));
-            if (sym == 27) return ZC_WIN_KEY_QUIT;   /* ESC */
+            if (sym == 27) return ZC_WIN_KEY_QUIT;
             if (sym == '1') return ZC_WIN_KEY_1;
             if (sym == '2') return ZC_WIN_KEY_2;
             if (sym == '3') return ZC_WIN_KEY_3;
             if (sym == '4') return ZC_WIN_KEY_4;
+            if (sym == '5') return ZC_WIN_KEY_5;
+            if (sym == '6') return ZC_WIN_KEY_6;
+            if (sym == '7') return ZC_WIN_KEY_7;
+            if (sym == '8') return ZC_WIN_KEY_8;
             if (sym == 'q' || sym == 'Q') return ZC_WIN_KEY_Q;
             if (sym == 'r' || sym == 'R') return ZC_WIN_KEY_R;
             if (sym == 's' || sym == 'S') return ZC_WIN_KEY_S;
+            if (sym == 't' || sym == 'T') return ZC_WIN_KEY_T;
+            if (sym == 'a' || sym == 'A' || sym == ZC_SDLK_LEFT) return ZC_WIN_KEY_LEFT;
+            if (sym == 'd' || sym == 'D' || sym == ZC_SDLK_RIGHT) return ZC_WIN_KEY_RIGHT;
             if (sym == ' ') return ZC_WIN_KEY_SPACE;
         }
     }
