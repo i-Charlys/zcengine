@@ -1,0 +1,85 @@
+#version 450
+// ZCEngine HD-2D Deferred PBR Lighting + Animated Mirror Water Compute Pass (PSO #1)
+// Evaluates directional moonlight/sunlight + up to 16 dynamic flickering point lights
+// (torches, flaming arrows, muzzle flashes) and planar rippled water reflections in RGBA16F.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D g_albedo;
+layout(set = 0, binding = 1) uniform sampler2D g_normal;
+layout(set = 0, binding = 2) uniform sampler2D g_orm;
+layout(set = 0, binding = 3) uniform sampler2D g_emissive;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D out_hdr;
+
+struct PointLight {
+    vec4 pos_radius;   // xy = pixel pos, z = height, w = radius
+    vec4 color_power;  // rgb = linear color, w = intensity
+};
+
+layout(std140, set = 0, binding = 5) uniform LightBlock {
+    PointLight lights[16];
+    uint light_count;
+    uint water_y;
+    uint enable_water;
+    uint style_mode;   // 0 = HD-2D PBR, 1 = Voxel/Minecraft
+    float time_sec;
+    float fog_density;
+} u_lights;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(out_hdr);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec3 albedo = texture(g_albedo, uv).rgb;
+    vec4 ninfo = texture(g_normal, uv);
+    vec3 nrm = normalize(vec3(ninfo.xy, sqrt(max(1.0 - dot(ninfo.xy, ninfo.xy), 0.05))));
+    vec3 orm = texture(g_orm, uv).rgb;
+    float rough = clamp(orm.g, 0.08, 1.0);
+    float metal = clamp(orm.b, 0.0, 1.0);
+    vec3 emissive = texture(g_emissive, uv).rgb;
+
+    vec3 ldir = (u_lights.style_mode == 1u)
+        ? normalize(vec3(-0.35, -0.75, 0.56))
+        : normalize(vec3(0.45, -0.58, 0.68));
+    vec3 lcol = (u_lights.style_mode == 1u) ? vec3(1.25, 1.22, 1.15) : vec3(0.38, 0.52, 0.85);
+    vec3 ambient = (u_lights.style_mode == 1u) ? vec3(0.42, 0.46, 0.50) : vec3(0.10, 0.14, 0.24);
+
+    float ndl = max(dot(nrm, ldir), 0.0);
+    vec3 hdr = albedo * (ambient + lcol * ndl) * orm.r + emissive;
+
+    // Specular metallic highlight (Blinn-Phong fast approximation)
+    vec3 hvec = normalize(ldir + vec3(0.0, 0.0, 1.0));
+    float shin = mix(64.0, 6.0, rough);
+    float spec = pow(max(dot(nrm, hvec), 0.0), shin) * mix(0.18, 1.1, metal);
+    hdr += mix(vec3(1.0), albedo, metal) * lcol * spec;
+
+    // Dynamic point lights (torches, arrows, tower flash)
+    for (uint i = 0u; i < u_lights.light_count && i < 16u; i++) {
+        vec2 d = vec2(px) - u_lights.lights[i].pos_radius.xy;
+        float r = max(u_lights.lights[i].pos_radius.w, 1.0);
+        float dist2 = dot(d, d);
+        if (dist2 < r * r) {
+            float att = max(1.0 - sqrt(dist2) / r, 0.0);
+            att = att * att;
+            vec3 pl = normalize(vec3(-d.x, -d.y, u_lights.lights[i].pos_radius.z));
+            float pndl = max(dot(nrm, pl), 0.0);
+            hdr += albedo * u_lights.lights[i].color_power.rgb * (u_lights.lights[i].color_power.w * att * (0.35 + 0.65 * pndl));
+        }
+    }
+
+    // Animated mirror water reflection strip at bottom of screen (Kingdom: Two Crowns style)
+    if (u_lights.enable_water != 0u && uint(px.y) >= u_lights.water_y) {
+        float dy = float(uint(px.y) - u_lights.water_y);
+        float wave = sin(dy * 0.28 + u_lights.time_sec * 4.0) * (1.2 + dy * 0.03);
+        int refl_y = max(int(u_lights.water_y) - int(dy) - 1, 0);
+        int refl_x = clamp(px.x + int(wave), 0, sz.x - 1);
+        vec2 ruv = (vec2(refl_x, refl_y) + 0.5) / vec2(sz);
+        vec3 rcol = texture(g_albedo, ruv).rgb * 0.58 + texture(g_emissive, ruv).rgb * 0.85;
+        vec3 tint = (u_lights.style_mode == 1u) ? vec3(0.18, 0.42, 0.72) : vec3(0.06, 0.13, 0.26);
+        hdr = mix(rcol, tint, clamp(0.28 + dy * 0.004, 0.0, 0.72));
+    }
+
+    imageStore(out_hdr, px, vec4(hdr, 1.0));
+}

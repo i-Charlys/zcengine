@@ -6,7 +6,9 @@
  * and sealed before the hot simulation/render loop begins.
  */
 
+#include "zc_eng_gltf.h"
 #include "zc_eng_mcp.h"
+#include "zc_hd2d_vulkan.h"
 
 #include <stdlib.h> /* for exit/strtoul only — ZERO heap calls! */
 
@@ -153,10 +155,14 @@ static void zc_eng_write_describe_api_buf(char *buf, size_t cap) {
 static void zc_eng_write_doctor_buf(char *buf, size_t cap) {
     ZcVulkanProbeResult vk;
     zc_eng_vulkan_probe(&vk);
+    ZcHd2dShaderStatus sh;
+    zc_hd2d_probe_shaders(&sh);
     size_t ps = zc_eng_os_page_size();
     snprintf(buf, cap,
              "{\"engine\":\"ZCEngine\",\"os_page_size\":%zu,\"pso_cap\":%u,"
              "\"boot_slice_max_bytes\":%u,\"hot_loop_mallocs\":0,"
+             "\"gltf_selftest\":\"%s\","
+             "\"hd2d_shaders\":{\"present\":%s,\"fixed_psos\":%u,\"glslc\":%s,\"glslang\":%s},"
              "\"vulkan\":{\"loader_found\":%s,\"available\":%s,"
              "\"api\":\"%u.%u\",\"device_count\":%u,"
              "\"device_name\":\"%s\",\"device_type\":\"%s\","
@@ -164,6 +170,9 @@ static void zc_eng_write_doctor_buf(char *buf, size_t cap) {
              "\"timestamp_period_ns\":%.3f},"
              "\"active_ref_backend\":\"CPU_VISBUF_Q16_16\"}",
              ps, ZC_RG_MAX_PSOS, ZC_PACK_MAX_BOOT_SLICE,
+             (zc_gltf_selftest() == 0) ? "ok" : "fail",
+             sh.shaders_present ? "true" : "false", sh.fixed_pso_count,
+             sh.glslc_found ? "true" : "false", sh.glslang_found ? "true" : "false",
              vk.loader_found ? "true" : "false",
              vk.available ? "true" : "false",
              vk.instance_api_major, vk.instance_api_minor,

@@ -52,7 +52,9 @@ On a desktop GPU system (e.g., CachyOS + NVIDIA TITAN RTX), `--doctor` automatic
 ## Included Game PoC: City Defense 2.5D ([src/city_defense.zc](src/city_defense.zc))
 
 - **2.5D side-perspective**: left side = Keep, Farms (passive gold/s) & Barracks (defender squads); center = Wall & Defense Tower; right side = infinite scaling enemy waves (normal + elites) marching right → left.
-- **Equilibrium & Push Loop**: clearing wave `W` advances to `W+1`; if a wave breaches the wall, the city repairs and stabilizes on `max(1, W-1)` to farm gold until you buy upgrades (`[1]` Farm, `[2]` Tower, `[3]` Wall, `[4]` Army) to break the equilibrium and push further (`[Q]` cycles quality tiers live, `[R]` rewinds via Time-Travel `.snapshot()`/`.restore()`).
+- **Equilibrium & Push Loop**: clearing wave `W` advances to `W+1`; if a wave breaches the wall, the city repairs and stabilizes on `max(1, W-1)` to farm gold until you buy upgrades (`[1]` Farm, `[2]` Tower, `[3]` Wall, `[4]` Army) to break the equilibrium and push further (`[S]` toggles **HD-2D HDR PBR** ↔ **Voxel/Minecraft**, `[Q]` cycles quality tiers live, `[R]` rewinds via Time-Travel `.snapshot()`/`.restore()`).
+- **HD-2D Modern Pipeline ([runtime/zc_city_25d.h](runtime/zc_city_25d.h))**: G-Buffer (Albedo, Normal Maps, Roughness/Metallic, HDR Emissive), dynamic flickering torches & flaming arrow point lights, animated mirror water reflections, atmospheric fog, particles, 1/4-res separable Bloom, ACES filmic tone mapping, and vignette.
+- **Vulkan 1.3 Shaders & glTF 2.0**: GLSL 450 shaders in [shaders/](shaders/) (`3` fixed PSOs ≤ 12 cap) probed via [runtime/zc_hd2d_vulkan.h](runtime/zc_hd2d_vulkan.h), plus a zero-malloc `.glb` validator in [runtime/zc_eng_gltf.h](runtime/zc_eng_gltf.h).
 - Opens a live interactive SDL2 window automatically via `dlopen` when `libSDL2-2.0.so.0` is available (falls back cleanly to `--verify-equilibrium` on headless hosts):
 
 ```bash

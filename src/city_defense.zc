@@ -13,6 +13,8 @@ import "std/io"
 
 extern "C" {
     fn zcd_init() -> i32
+    fn zcd_set_style(style: i32)
+    fn zcd_parse_style(s: const *u8, len: i64) -> i32
     fn zcd_draw_reset()
     fn zcd_draw_push(x_q16: i32, z_q16: i32, hp: i32, max_hp: i32, kind: i32)
     fn zcd_render_frame(wave: i32, best_wave: i32, eq_wave: i32, gold: i32, gold_per_sec: i32, wall_hp: i32, wall_max_hp: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, enemies_alive: i32, defenders_alive: i32, eq_hold: i32, tick: i32, tier: i32, fire_flash: i32, filmstrip_slot: i32) -> i32
@@ -99,6 +101,7 @@ struct CityState {
     kills: i32,
     tick: i32,
     tier: i32,
+    style: i32,
 }
 
 fn out_ln(msg: const u8[]) {
@@ -148,6 +151,7 @@ fn make_initial_city() -> CityState {
         kills: 0i32,
         tick: 0i32,
         tier: 0i32,
+        style: 0i32,
     }
 }
 
@@ -602,23 +606,33 @@ fn cmd_verify_equilibrium() -> i64 {
     _s1 := zcd_save_frame_ppm(as_bytes_ptr("/tmp/zc_city_final.ppm"), 22)
     _s2 := zcd_save_filmstrip_ppm(as_bytes_ptr("/tmp/zc_city_filmstrip.ppm"), 26)
 
+    // Render same exact scene state in VOXEL (Minecraft-inspired) style for visual comparison
+    zcd_set_style(1i32)
+    st.style = 1i32
+    render_city(&st, -1i32)
+    _s3 := zcd_save_frame_ppm(as_bytes_ptr("/tmp/zc_city_voxel.ppm"), 22)
+    zcd_set_style(0i32)
+    st.style = 0i32
+
     if base_eq <= 0i32 || st.best_wave <= base_best {
         out_ln("{\"ok\":false,\"reason\":\"equilibrium_or_upgrade_push_not_observed\"}")
         return 2
     }
-    out_ln("{\"ok\":true,\"equilibrium_reached\":true,\"upgrades_broke_equilibrium\":true,\"captures\":[\"/tmp/zc_city_final.ppm\",\"/tmp/zc_city_filmstrip.ppm\"]}")
+    out_ln("{\"ok\":true,\"equilibrium_reached\":true,\"upgrades_broke_equilibrium\":true,\"styles\":[\"hd2d\",\"voxel\"],\"captures\":[\"/tmp/zc_city_final.ppm\",\"/tmp/zc_city_voxel.ppm\",\"/tmp/zc_city_filmstrip.ppm\"]}")
     0
 }
 
-fn cmd_interactive() -> i64 {
+fn cmd_interactive(init_style: i32) -> i64 {
     if zcd_init() != 0i32 {
         return 1
     }
+    zcd_set_style(init_style)
     if zcd_win_open() != 1i32 {
         out_ln("{\"info\":\"No SDL2 display available; falling back to --verify-equilibrium\"}")
         return cmd_verify_equilibrium()
     }
     st := make_initial_city()
+    st.style = init_style
     start_wave(&st, 1i32)
     snap_e := Enemies.snapshot()
     snap_d := Defenders.snapshot()
@@ -650,6 +664,9 @@ fn cmd_interactive() -> i64 {
             st = snap_st
         } else if key == 8i32 {
             paused = !paused
+        } else if key == 9i32 {
+            st.style = (st.style + 1i32) % 2i32
+            zcd_set_style(st.style)
         }
 
         if !paused {
@@ -671,20 +688,37 @@ fn cmd_interactive() -> i64 {
 fn main() -> i64 {
     argc := args_count()
     if argc < 2i32 {
-        return cmd_interactive()
+        return cmd_interactive(0i32)
     }
-    cmd_buf := [0u8; 128]
-    clen := arg_get(1i32, cmd_buf[0..128])
-    if clen < 0 {
-        return 1
+    init_style: i32 := 0i32
+    arg_buf := [0u8; 128]
+    val_buf := [0u8; 128]
+    want_verify: bool := false
+    i: i32 := 1i32
+    while i < argc {
+        alen := arg_get(i, arg_buf[0..128])
+        if alen >= 0 {
+            a := arg_buf[0..alen]
+            if bytes_eq(a, "--verify-equilibrium") {
+                want_verify = true
+                i = i + 1i32
+            } else if bytes_eq(a, "--style") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..128])
+                if vlen > 0 {
+                    init_style = zcd_parse_style(as_bytes_ptr(val_buf[0..vlen]), vlen)
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--play") {
+                i = i + 1i32
+            } else {
+                i = i + 1i32
+            }
+        } else {
+            i = i + 1i32
+        }
     }
-    cmd := cmd_buf[0..clen]
-    if bytes_eq(cmd, "--verify-equilibrium") {
+    if want_verify {
         return cmd_verify_equilibrium()
     }
-    if bytes_eq(cmd, "--play") {
-        return cmd_interactive()
-    }
-    out_ln("Usage: city_defense [--play|--verify-equilibrium]")
-    0
+    return cmd_interactive(init_style)
 }

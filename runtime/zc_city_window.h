@@ -39,6 +39,7 @@ extern "C" {
 #define ZC_WIN_KEY_Q 6
 #define ZC_WIN_KEY_R 7
 #define ZC_WIN_KEY_SPACE 8
+#define ZC_WIN_KEY_S 9
 
 /* Minimal SDL2 ABI constants */
 #define ZC_SDL_INIT_VIDEO 0x00000020u
@@ -192,6 +193,7 @@ static inline int32_t zc_city_window_poll_key(ZcCityWindow *w) {
             if (sym == '4') return ZC_WIN_KEY_4;
             if (sym == 'q' || sym == 'Q') return ZC_WIN_KEY_Q;
             if (sym == 'r' || sym == 'R') return ZC_WIN_KEY_R;
+            if (sym == 's' || sym == 'S') return ZC_WIN_KEY_S;
             if (sym == ' ') return ZC_WIN_KEY_SPACE;
         }
     }

@@ -9,12 +9,13 @@
 
 #include <stdlib.h> /* strtoul only — zero heap calls */
 
-#define ZC_CITY_ARENA_BYTES (16U * 1024U * 1024U)
+#define ZC_CITY_ARENA_BYTES (48U * 1024U * 1024U)
 
 static ZcEngArena g_city_arena;
 static ZcCityRenderer g_city_ren;
 static ZcCityWindow g_city_win;
 static bool g_city_ready = false;
+static int32_t g_city_style = ZC_STYLE_HD2D;
 
 static void zc_city_copy_str(char *dst, size_t cap, const uint8_t *src, int64_t len) {
     if (dst == NULL || cap == 0u) return;
@@ -53,6 +54,19 @@ void zcd_draw_push(int32_t x_q16, int32_t z_q16, int32_t hp, int32_t max_hp, int
     g_city_ren.ents[i].kind = (kind < 0) ? 0u : (uint32_t)kind;
 }
 
+void zcd_set_style(int32_t style) {
+    g_city_style = (style == ZC_STYLE_VOXEL) ? ZC_STYLE_VOXEL : ZC_STYLE_HD2D;
+}
+
+int32_t zcd_parse_style(const uint8_t *s, int64_t len) {
+    char buf[32];
+    zc_city_copy_str(buf, sizeof(buf), s, len);
+    if (strcmp(buf, "voxel") == 0 || strcmp(buf, "minecraft") == 0) {
+        return ZC_STYLE_VOXEL;
+    }
+    return ZC_STYLE_HD2D;
+}
+
 int32_t zcd_render_frame(int32_t wave, int32_t best_wave, int32_t eq_wave,
                          int32_t gold, int32_t gold_per_sec,
                          int32_t wall_hp, int32_t wall_max_hp,
@@ -78,6 +92,7 @@ int32_t zcd_render_frame(int32_t wave, int32_t best_wave, int32_t eq_wave,
     hud.equilibrium_hold = eq_hold;
     hud.tick = tick;
     hud.tier = tier;
+    hud.style = g_city_style;
     hud.tower_fire_flash = fire_flash;
     zc_city_render_frame(&g_city_ren, &hud);
     if (filmstrip_slot >= 0 && filmstrip_slot < 8) {
