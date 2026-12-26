@@ -1,0 +1,33 @@
+ZC_ROOT ?= /home/kylian/workspace/ZC
+PYTHON  ?= python3
+CC      ?= gcc
+BUILD   := build
+CFLAGS_EXTRA := -std=c11 -Wall -Wextra -Werror -Wpedantic -Iruntime
+LDFLAGS_EXTRA := -lm -ldl
+
+.PHONY: all ubsan fmt verify clean
+
+all: $(BUILD)/zcengine
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/zcengine: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
+	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --opt O3 \
+		src/zcengine.zc runtime/zc_eng_shim.c -o $(BUILD)/zcengine
+
+ubsan: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
+	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --emit-c $(BUILD)/zcengine_gen.c src/zcengine.zc
+	$(CC) $(CFLAGS_EXTRA) -O1 -g -fsanitize=undefined -fno-sanitize-recover=all \
+		-I$(ZC_ROOT)/csrc \
+		$(BUILD)/zcengine_gen.c $(ZC_ROOT)/csrc/zclang_std_shim.c runtime/zc_eng_shim.c \
+		$(LDFLAGS_EXTRA) -o $(BUILD)/zcengine_ubsan
+
+fmt:
+	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang fmt --check src/zcengine.zc
+
+verify:
+	bash scripts/verify.sh
+
+clean:
+	rm -rf $(BUILD)

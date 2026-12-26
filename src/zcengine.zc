@@ -1,0 +1,557 @@
+// zcengine.zc — ZCEngine Milestone 1 Core (Anti-OOP, Zero-Malloc, AI-Native)
+//
+// 100% Canonical ZC (--strict-syntax, zero dynamic heap allocation, zero floats in simulation).
+// Combines:
+//   - State-partitioned SoA `table` (Active / Sleeping / Dead) + Time-Travel `.snapshot()`/`.restore()`
+//   - DBSP `incremental view` (O(|delta|) aggregation)
+//   - Effect-declared `phase SimTick` (explicit reads/writes footprint)
+//   - `#[wire]` zero-UB binary packet header for `.zcpack`
+//   - Fixed-PSO Visibility Buffer Render Graph + .zcpack Boot-Slice + local MCP server via C11 shim
+
+import "std/env"
+import "std/io"
+import "std/string"
+
+extern "C" {
+    fn zce_boot(pack_path: const *u8, plen: i64, tier: i32) -> i32
+    fn zce_cook_pack(pack_path: const *u8, plen: i64) -> i32
+    fn zce_scene_reset()
+    fn zce_scene_push(px: i32, py: i32, pz: i32, mesh_id: i32, mat_id: i32, state: i32)
+    fn zce_render_tick(tier: i32, tick: i32, build_debug: i32, capture_dir: const *u8, cap_len: i64, filmstrip_slot: i32) -> i32
+    fn zce_write_filmstrip(path: const *u8, plen: i64) -> i32
+    fn zce_last_frame_hash() -> i64
+    fn zce_last_anomalies_ok() -> i32
+    fn zce_sealed_reject_check() -> i32
+    fn zce_print_doctor() -> i32
+    fn zce_print_describe_api() -> i32
+    fn zce_print_profile(tier: i32) -> i32
+    fn zce_print_spatial(tier: i32) -> i32
+    fn zce_verify_tiers() -> i32
+    fn zce_ab_bench() -> i32
+    fn zce_verify_diag_reject() -> i32
+    fn zce_repro_dump(tick: i32, fault_code: i32) -> i32
+    fn zce_repro_verify() -> i32
+    fn zce_parse_tier_cstr(s: const *u8, len: i64) -> i32
+    fn zce_parse_u32_cstr(s: const *u8, len: i64, fallback: i32) -> i32
+    fn zce_run_mcp(port: i32, max_requests: i32) -> i32
+}
+
+// FlatTape `.zcpack` header validated with memcpy-only zero-UB wire codec
+#[wire(magic = 0x5A43504B, version = 1, endian = "le")]
+packed struct ZcPackWireHdr {
+    magic: u32,
+    version: u16,
+    flags: u16,
+    boot_slice_bytes: u32,
+    pso_count: u32,
+}
+
+// Anti-OOP SoA entity world (fixed capacity, zero heap, state-partitioned)
+table Entities [cap 256] {
+    state Active {
+        px: i32,
+        py: i32,
+        pz: i32,
+        vx: i32,
+        vy: i32,
+        vz: i32,
+        mesh_id: i32,
+        mat_id: i32,
+        team: i64,
+        hp: i64 invariant(hp > 0),
+    }
+    state Sleeping {
+        px: i32,
+        py: i32,
+        pz: i32,
+        mesh_id: i32,
+        mat_id: i32,
+        team: i64,
+    }
+    state Dead {
+        px: i32,
+        py: i32,
+        pz: i32,
+    }
+}
+
+// O(|delta|) DBSP-maintained team HP rollup
+incremental view ActiveTeamHp :=
+    from Entities.Active
+    where hp > 0
+    group_by team
+    sum(hp)
+
+// Fixed Q16.16 deterministic simulation constants
+const Q1: i32 := 65536i32
+const GRAVITY_Q16: i32 := -2600i32
+const FLOOR_Y_Q16: i32 := 49152i32 // 0.75 m above ground
+const WALL_X_Q16: i32 := 360448i32 // +/- 5.5 m
+const WALL_Z_MIN_Q16: i32 := 131072i32 // +2.0 m
+const WALL_Z_MAX_Q16: i32 := 720896i32 // +11.0 m
+
+// Effect-declared simulation phase: strictly disjoint reads/writes footprint
+phase SimTick
+    reads(Entities.Active.vx, Entities.Active.vz)
+    writes(Entities.Active.px, Entities.Active.py, Entities.Active.pz, Entities.Active.vy)
+    on cpu
+{
+    for e in Entities.Active {
+        e.px = e.px + e.vx
+        e.pz = e.pz + e.vz
+        e.vy = e.vy + GRAVITY_Q16
+        e.py = e.py + e.vy
+        if e.py < FLOOR_Y_Q16 {
+            e.py = FLOOR_Y_Q16
+            e.vy = 0i32 - (e.vy * 4i32) / 5i32
+            if e.vy < 18000i32 {
+                e.vy = 32000i32
+            }
+        }
+        if e.px < (0i32 - WALL_X_Q16) || e.px > WALL_X_Q16 {
+            if e.px < (0i32 - WALL_X_Q16) {
+                e.px = 0i32 - WALL_X_Q16
+            } else {
+                e.px = WALL_X_Q16
+            }
+        }
+        if e.pz < WALL_Z_MIN_Q16 {
+            e.pz = WALL_Z_MIN_Q16
+        }
+        if e.pz > WALL_Z_MAX_Q16 {
+            e.pz = WALL_Z_MAX_Q16
+        }
+    }
+}
+
+fn out_ln(msg: const u8[]) {
+    _ := stdout_writeln(msg)
+}
+
+fn arg_get(idx: i32, dst: u8[]) -> i64 {
+    res := arg_copy(idx, dst)
+    switch res {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+fn bytes_eq(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn seed_world() {
+    for i in 0..18 {
+        row := i / 6
+        col := i % 6
+        px := ((col - 2) * 2 * 65536 - 32768) as i32
+        py := ((1 + (row % 2)) * 65536 + (i % 3) * 26000) as i32
+        pz := ((row * 3 + 2) * 65536) as i32
+        mesh_id := (i % 2) as i32
+        mat_id := (1 + (i % 3)) as i32
+        if row == 2 && col >= 4 {
+            _hs := Entities.spawn_Sleeping(px, py, pz, mesh_id, mat_id, 2)
+        } else {
+            vx := (if (i % 2) == 0 { 1600 } else { -1600 }) as i32
+            vy := ((i % 4) * 5000) as i32
+            vz := (if row == 0 { 800 } else { -600 }) as i32
+            team := 1 + (i % 2)
+            hp := 50 + (i % 5) * 10
+            if hp > 0 {
+                _ha := Entities.spawn_Active(px, py, pz, vx, vy, vz, mesh_id, mat_id, team, hp)
+            }
+        }
+    }
+    ActiveTeamHp.sync()
+}
+
+fn push_world_to_renderer() {
+    zce_scene_reset()
+    for e in Entities.Active {
+        zce_scene_push(e.px, e.py, e.pz, e.mesh_id, e.mat_id, 0i32)
+    }
+    for s in Entities.Sleeping {
+        zce_scene_push(s.px, s.py, s.pz, s.mesh_id, s.mat_id, 1i32)
+    }
+}
+
+fn verify_world_invariants() -> i32 {
+    for e in Entities.Active {
+        if e.py < (0i32 - 10i32 * Q1) || e.py > (40i32 * Q1) {
+            return 1i32
+        }
+        if e.px < (0i32 - 20i32 * Q1) || e.px > (20i32 * Q1) {
+            return 2i32
+        }
+        if e.hp <= 0 {
+            return 3i32
+        }
+    }
+    0i32
+}
+
+fn check_wire_hdr() -> i32 {
+    buf := [0u8; 16]
+    hdr := ZcPackWireHdr {
+        magic: 0x5A43504Bu32,
+        version: 1u16,
+        flags: 0u16,
+        boot_slice_bytes: 16384u32,
+        pso_count: 10u32,
+    }
+    enc := ZcPackWireHdr.encode_wire(hdr, buf)
+    enc_ok := switch enc {
+        Ok(sz) => sz == 16u64,
+        Err(_) => false,
+    }
+    if not enc_ok {
+        return 1i32
+    }
+    dec := ZcPackWireHdr.validate_wire(buf)
+    dec_ok := switch dec {
+        Ok(p) => p.magic == 0x5A43504Bu32 && p.version == 1u16 && p.pso_count == 10u32,
+        Err(_) => false,
+    }
+    if not dec_ok {
+        return 2i32
+    }
+    buf[0] = 0u8
+    bad := ZcPackWireHdr.validate_wire(buf)
+    switch bad {
+        Ok(_) => 3i32,
+        Err(_) => 0i32,
+    }
+}
+
+fn cmd_verify_timetravel() -> i64 {
+    seed_world()
+    s0 := Entities.snapshot()
+    push_world_to_renderer()
+    rc0 := zce_render_tick(3i32, 0i32, 0i32, as_bytes_ptr(""), 0, -1i32)
+    if rc0 != 0i32 {
+        return 1
+    }
+    hash0 := zce_last_frame_hash()
+
+    for _t in 0..20 {
+        run_phases(SimTick)
+        ActiveTeamHp.sync()
+    }
+    push_world_to_renderer()
+    rc1 := zce_render_tick(3i32, 20i32, 0i32, as_bytes_ptr(""), 0, -1i32)
+    if rc1 != 0i32 {
+        return 2
+    }
+    hash20 := zce_last_frame_hash()
+    if hash20 == hash0 {
+        out_ln("[FAIL] world did not evolve between tick 0 and tick 20")
+        return 3
+    }
+
+    Entities.restore(s0)
+    push_world_to_renderer()
+    rc2 := zce_render_tick(3i32, 0i32, 0i32, as_bytes_ptr(""), 0, -1i32)
+    if rc2 != 0i32 {
+        return 4
+    }
+    hash_rewound := zce_last_frame_hash()
+    if hash_rewound != hash0 {
+        out_ln("[FAIL] Time-Travel restore mismatch")
+        return 5
+    }
+
+    for _t in 0..20 {
+        run_phases(SimTick)
+        ActiveTeamHp.sync()
+    }
+    push_world_to_renderer()
+    rc3 := zce_render_tick(3i32, 20i32, 0i32, as_bytes_ptr(""), 0, -1i32)
+    if rc3 != 0i32 {
+        return 6
+    }
+    hash20_replay := zce_last_frame_hash()
+    if hash20_replay != hash20 {
+        out_ln("[FAIL] Deterministic replay mismatch at tick 20")
+        return 7
+    }
+    out_ln("{\"ok\":true,\"timetravel_exact\":true,\"replay_exact\":true}")
+    0
+}
+
+fn cmd_verify_repro() -> i64 {
+    seed_world()
+    for _t in 0..5 {
+        run_phases(SimTick)
+        ActiveTeamHp.sync()
+    }
+    push_world_to_renderer()
+    rc_dump := zce_repro_dump(5i32, 1i32)
+    if rc_dump != 0i32 {
+        return 1
+    }
+    rc_ver := zce_repro_verify()
+    if rc_ver != 0i32 {
+        return 2
+    }
+    0
+}
+
+fn cmd_selftest() -> i64 {
+    if check_wire_hdr() != 0i32 {
+        out_ln("[FAIL] #[wire] ZcPackWireHdr round-trip failed")
+        return 1
+    }
+    seed_world()
+    if Entities.Active.count() != 16 || Entities.Sleeping.count() != 2 {
+        out_ln("[FAIL] unexpected entity state partition counts")
+        return 2
+    }
+    team1_hp := ActiveTeamHp.get(1)
+    team2_hp := ActiveTeamHp.get(2)
+    if team1_hp <= 0 || team2_hp <= 0 {
+        out_ln("[FAIL] DBSP ActiveTeamHp view invalid")
+        return 3
+    }
+    for _t in 0..10 {
+        run_phases(SimTick)
+        ActiveTeamHp.sync()
+    }
+    if verify_world_invariants() != 0i32 {
+        out_ln("[FAIL] simulation invariants violated")
+        return 4
+    }
+    push_world_to_renderer()
+    rc := zce_render_tick(0i32, 10i32, 1i32, as_bytes_ptr(""), 0, -1i32)
+    if rc != 0i32 {
+        out_ln("[FAIL] render tick failed")
+        return 5
+    }
+    if zce_last_anomalies_ok() != 1i32 {
+        out_ln("[FAIL] frame anomaly detector triggered")
+        return 6
+    }
+    if zce_sealed_reject_check() != 1i32 {
+        out_ln("[FAIL] sealed arena failed to reject hot-loop allocation")
+        return 7
+    }
+    out_ln("{\"ok\":true,\"wire_hdr\":\"ok\",\"soa_active\":16,\"soa_sleeping\":2,\"dbsp_views\":\"ok\",\"render_anomalies\":\"none\",\"arena_sealed_guard\":\"ok\",\"hot_loop_mallocs\":0}")
+    0
+}
+
+fn copy_str(dst: u8[], src: const u8[]) -> i64 {
+    if src.len > dst.len {
+        return 0
+    }
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    src.len
+}
+
+fn cmd_run_headless(argc: i32) -> i64 {
+    tier: i32 := 0i32
+    ticks: i32 := 24i32
+    want_profile: bool := false
+    want_diag: bool := false
+
+    arg_buf := [0u8; 512]
+    val_buf := [0u8; 512]
+    cap_buf := [0u8; 512]
+    cap_len: i64 := 0
+    film_buf := [0u8; 512]
+    film_len: i64 := 0
+    pack_buf := [0u8; 512]
+    pack_len := copy_str(pack_buf[0..512], "/tmp/zcengine_scene.zcpack")
+
+    i: i32 := 2i32
+    while i < argc {
+        alen := arg_get(i, arg_buf[0..512])
+        if alen >= 0 {
+            a := arg_buf[0..alen]
+            if bytes_eq(a, "--tier") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..512])
+                if vlen > 0 {
+                    tier = zce_parse_tier_cstr(as_bytes_ptr(val_buf[0..vlen]), vlen)
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--ticks") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..512])
+                if vlen > 0 {
+                    ticks = zce_parse_u32_cstr(as_bytes_ptr(val_buf[0..vlen]), vlen, 24i32)
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--capture") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, cap_buf[0..512])
+                if vlen > 0 {
+                    cap_len = vlen
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--filmstrip") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, film_buf[0..512])
+                if vlen > 0 {
+                    film_len = vlen
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--pack") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, pack_buf[0..512])
+                if vlen > 0 {
+                    pack_len = vlen
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--profile-json") {
+                want_profile = true
+                i = i + 1i32
+            } else if bytes_eq(a, "--diag-json") {
+                want_diag = true
+                i = i + 1i32
+            } else {
+                i = i + 1i32
+            }
+        } else {
+            i = i + 1i32
+        }
+    }
+
+    if zce_boot(as_bytes_ptr(pack_buf[0..pack_len]), pack_len, tier) != 0i32 {
+        out_ln("{\"ok\":false,\"layer\":\"boot\",\"hint\":\"failed to boot .zcpack or mmap arena\"}")
+        return 1
+    }
+
+    seed_world()
+    slot: i32 := 0i32
+    step_div: i32 := if ticks >= 8i32 { ticks / 8i32 } else { 1i32 }
+    t: i32 := 0i32
+    while t < ticks {
+        run_phases(SimTick)
+        ActiveTeamHp.sync()
+        inv := verify_world_invariants()
+        if inv != 0i32 {
+            push_world_to_renderer()
+            _rd := zce_repro_dump(t, inv)
+            if want_diag {
+                out_ln("{\"ok\":false,\"layer\":\"sim_invariant\",\"repro\":\"/tmp/zcengine_repro.zcrepro\"}")
+            }
+            return 2
+        }
+        is_last := (t + 1i32 == ticks)
+        want_slot := (t % step_div == 0i32) && (slot < 8i32)
+        if want_slot || is_last {
+            push_world_to_renderer()
+            use_slot: i32 := if want_slot { slot } else { -1i32 }
+            if want_slot {
+                slot = slot + 1i32
+            }
+            dbg: i32 := if is_last { 1i32 } else { 0i32 }
+            if is_last && cap_len > 0 {
+                _rc := zce_render_tick(tier, t, dbg, as_bytes_ptr(cap_buf[0..cap_len]), cap_len, use_slot)
+            } else {
+                _rc := zce_render_tick(tier, t, dbg, as_bytes_ptr(""), 0, use_slot)
+            }
+        }
+        t = t + 1i32
+    }
+
+    if film_len > 0 {
+        _wf := zce_write_filmstrip(as_bytes_ptr(film_buf[0..film_len]), film_len)
+    }
+
+    if want_profile {
+        return zce_print_profile(tier) as i64
+    }
+    zce_print_spatial(tier) as i64
+}
+
+fn main() -> i64 {
+    argc := args_count()
+    if argc < 2i32 {
+        return cmd_selftest()
+    }
+    cmd_buf := [0u8; 256]
+    clen := arg_get(1i32, cmd_buf[0..256])
+    if clen < 0 {
+        return 1
+    }
+    cmd := cmd_buf[0..clen]
+
+    if bytes_eq(cmd, "--selftest") {
+        return cmd_selftest()
+    }
+    if bytes_eq(cmd, "--doctor") {
+        return zce_print_doctor() as i64
+    }
+    if bytes_eq(cmd, "--describe-api") {
+        return zce_print_describe_api() as i64
+    }
+    if bytes_eq(cmd, "--cook") {
+        p_buf := [0u8; 512]
+        p_len: i64 := 0
+        if argc >= 3i32 {
+            p_len = arg_get(2i32, p_buf[0..512])
+        } else {
+            p_len = copy_str(p_buf[0..512], "/tmp/zcengine_scene.zcpack")
+        }
+        if p_len < 0 {
+            return 1
+        }
+        return zce_cook_pack(as_bytes_ptr(p_buf[0..p_len]), p_len) as i64
+    }
+    if bytes_eq(cmd, "--run-headless") {
+        return cmd_run_headless(argc)
+    }
+    if bytes_eq(cmd, "--verify-tiers") {
+        return zce_verify_tiers() as i64
+    }
+    if bytes_eq(cmd, "--ab-bench") {
+        return zce_ab_bench() as i64
+    }
+    if bytes_eq(cmd, "--verify-timetravel") {
+        return cmd_verify_timetravel()
+    }
+    if bytes_eq(cmd, "--verify-repro") {
+        return cmd_verify_repro()
+    }
+    if bytes_eq(cmd, "--verify-diag") {
+        return zce_verify_diag_reject() as i64
+    }
+    if bytes_eq(cmd, "--mcp-server") {
+        port: i32 := 8765i32
+        max_req: i32 := 0i32
+        arg_buf := [0u8; 64]
+        val_buf := [0u8; 64]
+        i: i32 := 2i32
+        while i < argc {
+            alen := arg_get(i, arg_buf[0..64])
+            if alen >= 0 {
+                a := arg_buf[0..alen]
+                if bytes_eq(a, "--port") && i + 1i32 < argc {
+                    vlen := arg_get(i + 1i32, val_buf[0..64])
+                    if vlen > 0 {
+                        port = zce_parse_u32_cstr(as_bytes_ptr(val_buf[0..vlen]), vlen, 8765i32)
+                    }
+                    i = i + 2i32
+                } else if bytes_eq(a, "--max-requests") && i + 1i32 < argc {
+                    vlen := arg_get(i + 1i32, val_buf[0..64])
+                    if vlen > 0 {
+                        max_req = zce_parse_u32_cstr(as_bytes_ptr(val_buf[0..vlen]), vlen, 0i32)
+                    }
+                    i = i + 2i32
+                } else {
+                    i = i + 1i32
+                }
+            } else {
+                i = i + 1i32
+            }
+        }
+        return zce_run_mcp(port, max_req) as i64
+    }
+    out_ln("Usage: zcengine [--selftest|--doctor|--describe-api|--cook <path>|--run-headless ...|--verify-tiers|--ab-bench|--verify-timetravel|--verify-repro|--verify-diag|--mcp-server]")
+    0
+}

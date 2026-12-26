@@ -1,0 +1,13 @@
+build/
+*.o
+*.obj
+*.exe
+*.so
+*.dylib
+*.dll
+*.ppm
+*.zcpack
+*.zcrepro
+__pycache__/
+*.pyc
+.DS_Store
