@@ -17,6 +17,7 @@
 #ifndef ZC_CITY_25D_H
 #define ZC_CITY_25D_H
 
+#include "zc_city_assets.h"
 #include "zc_eng_arena.h"
 #include "zc_eng_rendergraph.h"
 
@@ -122,6 +123,8 @@ typedef struct ZcCityRenderer {
     uint32_t light_count;
     ZcCityDrawEnt ents[ZC_CITY_MAX_DRAW_ENTS];
     uint32_t ent_count;
+    /* Optional mmap-mounted painted HD-2D sprite/background pack (NULL = procedural fallback) */
+    const ZcCityAssetPack *assets;
     uint32_t width;
     uint32_t height;
     uint64_t last_frame_ns;
@@ -791,6 +794,111 @@ static inline void zc_gbuf_draw_wall_archer(ZcCityRenderer *r, int32_t ax, int32
 }
 
 /* =========================================================================
+ * Painted HD-2D Asset Pack Blitters (mmap G-Buffer: 7 B/px + Sobel Normals)
+ * ========================================================================= */
+
+static inline bool zc_city_blit_bg_asset(ZcCityRenderer *r, uint32_t asset_id) {
+    const ZcCityAssetEntry *e = zc_city_assets_find(r->assets, asset_id);
+    if (e == NULL || e->w == 0u || e->h == 0u) return false;
+    const uint8_t *src = r->assets->mapped + e->off;
+    uint32_t w = r->width, h = r->height;
+    for (uint32_t y = 0u; y < h; y++) {
+        uint32_t sy = (y * e->h) / h;
+        const uint8_t *row = src + (size_t)sy * (size_t)e->w * 7u;
+        for (uint32_t x = 0u; x < w; x++) {
+            uint32_t sx = (x * e->w) / w;
+            const uint8_t *p = row + (size_t)sx * 7u;
+            uint8_t meta = p[6];
+            uint8_t emi_k = (uint8_t)((meta >> 4u) & 0x0Fu);
+            uint8_t met_k = (uint8_t)(meta & 0x0Fu);
+            /* Base emissive boost for moon/stars in the painted twilight sky */
+            uint8_t er = (uint8_t)(emi_k > 0u ? ((uint32_t)p[0] * (uint32_t)(emi_k + 4u) / 16u) : (p[0] >> 2u));
+            uint8_t eg = (uint8_t)(emi_k > 0u ? ((uint32_t)p[1] * (uint32_t)(emi_k + 4u) / 16u) : (p[1] >> 2u));
+            uint8_t eb = (uint8_t)(emi_k > 0u ? ((uint32_t)p[2] * (uint32_t)(emi_k + 4u) / 16u) : (p[2] >> 2u));
+            int8_t nx = (int8_t)p[4];
+            int8_t ny = (int8_t)p[5];
+            zc_gbuf_put(r, (int32_t)x, (int32_t)y, p[0], p[1], p[2],
+                        nx, ny, (uint8_t)(230u - met_k * 10u), (uint8_t)(met_k * 17u), er, eg, eb);
+        }
+    }
+    return true;
+}
+
+static inline bool zc_city_blit_sprite_asset(ZcCityRenderer *r, uint32_t asset_id,
+                                             int32_t center_x, int32_t foot_y,
+                                             int32_t target_h, bool contact_shadow) {
+    const ZcCityAssetEntry *e = zc_city_assets_find(r->assets, asset_id);
+    if (e == NULL || e->w == 0u || e->h == 0u || target_h <= 2) return false;
+    int32_t dw = (int32_t)(((int64_t)e->w * (int64_t)target_h) / (int64_t)e->h);
+    if (dw < 2) dw = 2;
+    int32_t x0 = center_x - dw / 2;
+    int32_t y0 = foot_y - target_h;
+    const uint8_t *src = r->assets->mapped + e->off;
+
+    /* Soft contact shadow oval right under feet/foundation */
+    if (contact_shadow) {
+        int32_t sh_y0 = foot_y - 3;
+        int32_t sh_y1 = foot_y + 4;
+        int32_t sh_x0 = x0 + dw / 8;
+        int32_t sh_x1 = x0 + dw - dw / 8;
+        if (sh_x0 < 0) sh_x0 = 0;
+        if (sh_y0 < 0) sh_y0 = 0;
+        if (sh_x1 >= (int32_t)r->width) sh_x1 = (int32_t)r->width - 1;
+        if (sh_y1 >= (int32_t)r->height) sh_y1 = (int32_t)r->height - 1;
+        for (int32_t y = sh_y0; y <= sh_y1; y++) {
+            for (int32_t x = sh_x0; x <= sh_x1; x++) {
+                size_t o3 = ((size_t)y * (size_t)r->width + (size_t)x) * 3u;
+                r->albedo_rgb[o3 + 0u] = (uint8_t)(r->albedo_rgb[o3 + 0u] >> 1u);
+                r->albedo_rgb[o3 + 1u] = (uint8_t)(r->albedo_rgb[o3 + 1u] >> 1u);
+                r->albedo_rgb[o3 + 2u] = (uint8_t)(r->albedo_rgb[o3 + 2u] >> 1u);
+            }
+        }
+    }
+
+    int32_t cy0 = y0 < 0 ? 0 : y0;
+    int32_t cy1 = (y0 + target_h) > (int32_t)r->height ? (int32_t)r->height : (y0 + target_h);
+    int32_t cx0 = x0 < 0 ? 0 : x0;
+    int32_t cx1 = (x0 + dw) > (int32_t)r->width ? (int32_t)r->width : (x0 + dw);
+    for (int32_t y = cy0; y < cy1; y++) {
+        uint32_t sy = (uint32_t)(((int64_t)(y - y0) * (int64_t)e->h) / (int64_t)target_h);
+        if (sy >= e->h) sy = e->h - 1u;
+        const uint8_t *row = src + (size_t)sy * (size_t)e->w * 7u;
+        for (int32_t x = cx0; x < cx1; x++) {
+            uint32_t sx = (uint32_t)(((int64_t)(x - x0) * (int64_t)e->w) / (int64_t)dw);
+            if (sx >= e->w) sx = e->w - 1u;
+            const uint8_t *p = row + (size_t)sx * 7u;
+            uint8_t a = p[3];
+            if (a < 28u) continue;
+            uint8_t meta = p[6];
+            uint8_t emi_k = (uint8_t)((meta >> 4u) & 0x0Fu);
+            uint8_t met_k = (uint8_t)(meta & 0x0Fu);
+            uint8_t er = (uint8_t)((uint32_t)p[0] * (uint32_t)emi_k / 15u);
+            uint8_t eg = (uint8_t)((uint32_t)p[1] * (uint32_t)emi_k / 15u);
+            uint8_t eb = (uint8_t)((uint32_t)p[2] * (uint32_t)emi_k / 15u);
+            if (a >= 215u) {
+                zc_gbuf_put(r, x, y, p[0], p[1], p[2],
+                            (int8_t)p[4], (int8_t)p[5],
+                            (uint8_t)(210u - met_k * 10u), (uint8_t)(met_k * 17u),
+                            er, eg, eb);
+            } else {
+                /* Soft anti-aliased edge blend */
+                size_t idx = (size_t)y * (size_t)r->width + (size_t)x;
+                size_t o3 = idx * 3u;
+                uint32_t ia = 255u - (uint32_t)a;
+                uint8_t br = (uint8_t)(((uint32_t)p[0] * a + (uint32_t)r->albedo_rgb[o3 + 0u] * ia) / 255u);
+                uint8_t bg = (uint8_t)(((uint32_t)p[1] * a + (uint32_t)r->albedo_rgb[o3 + 1u] * ia) / 255u);
+                uint8_t bb = (uint8_t)(((uint32_t)p[2] * a + (uint32_t)r->albedo_rgb[o3 + 2u] * ia) / 255u);
+                zc_gbuf_put(r, x, y, br, bg, bb,
+                            (int8_t)p[4], (int8_t)p[5],
+                            (uint8_t)(210u - met_k * 10u), (uint8_t)(met_k * 17u),
+                            er, eg, eb);
+            }
+        }
+    }
+    return true;
+}
+
+/* =========================================================================
  * Main Multi-Pass HD-2D / Voxel Renderer
  * ========================================================================= */
 
@@ -804,19 +912,25 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     r->light_count = 0u;
 
     bool is_voxel = (hud->style == ZC_STYLE_VOXEL);
+    bool use_painted = (!is_voxel) && (r->assets != NULL) && r->assets->valid;
     bool do_fog = (tier <= ZC_TIER_MEDIUM) && !is_voxel;
     bool do_water = (tier <= ZC_TIER_MEDIUM);
     bool do_bloom = (tier <= ZC_TIER_HIGH) && !is_voxel;
     bool do_point_lights = (tier <= ZC_TIER_LOW) && !is_voxel;
 
     int32_t horizon_y = (int32_t)(h * 56u / 100u);
-    int32_t water_y = (int32_t)(h * 81u / 100u);
+    int32_t road_y0 = (int32_t)(h * 66u / 100u);
+    int32_t road_y1 = (int32_t)(h * 75u / 100u);
+    int32_t water_y = use_painted ? (int32_t)(h * 83u / 100u) : (int32_t)(h * 81u / 100u);
     int32_t wall_sx = zc_city_world_to_sx(0, w);
     int32_t unit = (int32_t)(h / 30u);
     if (unit < 6) unit = 6;
 
-    /* === PASS 1: G-BUFFER (Albedo, Normal Map, Roughness/Metallic, Emissive HDR) === */
-    for (uint32_t y = 0u; y < (uint32_t)horizon_y; y++) {
+    /* === PASS 1: G-BUFFER (Painted HD-2D ZCH2 pack or Procedural/Voxel fallback) === */
+    if (use_painted && zc_city_blit_bg_asset(r, ZCH2_ASSET_BG)) {
+        /* Hand-painted HD-2D landscape + Sobel Normal Map + Moon/Stars Emissive ready! */
+    } else {
+        for (uint32_t y = 0u; y < (uint32_t)horizon_y; y++) {
         uint32_t t = (y * 255u) / (uint32_t)horizon_y;
         uint8_t sr, sg, sb;
         if (is_voxel) {
@@ -887,8 +1001,6 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     }
 
     /* Ground plane: LEFT = pasture + cobblestone lane, RIGHT = scorched dirt battleground */
-    int32_t road_y0 = (int32_t)(h * 66u / 100u);
-    int32_t road_y1 = (int32_t)(h * 75u / 100u);
     for (uint32_t y = (uint32_t)horizon_y; y < h; y++) {
         bool on_road = ((int32_t)y >= road_y0 && (int32_t)y <= road_y1);
         for (uint32_t x = 0u; x < w; x++) {
@@ -931,89 +1043,195 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
             }
         }
     }
+    } /* end procedural/voxel background & ground fallback */
 
-    int32_t base_y = (int32_t)(h * 64u / 100u);
-
-    /* LEFT SIDE — 5 BUILDABLE CITY PLOTS INSIDE THE WALL */
-    for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
-        int32_t pcx = zc_city_plot_cx(si, w);
-        zc_gbuf_draw_city_plot(r, pcx, base_y, unit, hud->slot_kind[si], hud->slot_lvl[si], hud->tick, is_voxel);
-        /* Farm plots draw animated golden wheat bed cleanly on grass below cobblestone road */
-        if (hud->slot_kind[si] == ZC_BLD_FARM) {
-            int32_t fw = unit * 2 + 12, fh = unit - 2;
-            int32_t fx = pcx - fw / 2;
-            int32_t fy = road_y1 + 5;
-            if (fy + fh >= water_y - 2) fy = water_y - fh - 4;
-            zc_gbuf_wood(r, fx, fy, fx + fw, fy + fh, 4, 96u, 68u, 36u);
-            int32_t sway = ((hud->tick / 8 + si) & 1) ? 1 : -1;
-            for (int32_t sx_w = fx + 2; sx_w < fx + fw - 1; sx_w += 3) {
-                uint8_t wr = (uint8_t)(224u + (zc_city_hash2d(sx_w, si) & 31u));
-                zc_gbuf_fill_rect(r, sx_w + sway, fy - 4, sx_w + sway + 1, fy + fh - 3, wr, 192u, 52u, -24, -40, 200u, 10u, 24u, 18u, 0u);
-            }
-            if (((hud->tick / 6 + si) & 3) == 0) {
-                zc_gbuf_fill_rect(r, pcx - 2, fy - 9, pcx + 2, fy - 6, 255u, 242u, 128u, 0, 0, 128u, 0u, 255u, 224u, 80u);
-            }
-        }
-    }
-
-    /* REMPART & TOUR (stone masonry + iron portcullis + hoarding + slate roof + muzzle flash) */
+    int32_t base_y = use_painted ? (int32_t)(h * 66u / 100u) : (int32_t)(h * 64u / 100u);
     int32_t wall_w = unit * 2 + 8;
     int32_t wall_h = unit * (4 + (hud->wall_lvl > 4 ? 3 : 2));
     int32_t wall_top = base_y - wall_h + unit * 2;
     int32_t wall_x0 = wall_sx - wall_w;
-    zc_gbuf_stone_bricks(r, wall_x0, wall_top, wall_sx, base_y + unit * 2, unit, 7, 148u, 156u, 174u, is_voxel);
-    zc_gbuf_stone_bricks(r, wall_sx + 1, wall_top + 2, wall_sx + unit, base_y + unit * 2 - 2, 8, 7, 102u, 110u, 128u, is_voxel);
-    for (int32_t m = 0; m < 3; m++) {
-        int32_t mx = wall_x0 + m * (wall_w / 3) + 1;
-        zc_gbuf_stone_bricks(r, mx, wall_top - 8, mx + wall_w / 3 - 4, wall_top, 8, 4, 168u, 176u, 194u, is_voxel);
-    }
-    zc_gbuf_fill_rect(r, wall_x0 + 8, base_y - unit / 2, wall_sx - 6, base_y + unit * 2, 34u, 30u, 32u, 0, 0, 220u, 40u, 0, 0, 0);
-    for (int32_t gx = wall_x0 + 11; gx < wall_sx - 6; gx += 5) {
-        zc_gbuf_fill_rect(r, gx, base_y - unit / 2, gx + 1, base_y + unit * 2, 132u, 140u, 156u, 20, 0, 72u, 235u, 0, 0, 0);
-    }
-    zc_gbuf_torch(r, wall_sx + 4, base_y - unit, hud->tick, 9, 175.0f, is_voxel);
-
     int32_t tw_w = unit * 2 + 4;
     int32_t tw_h = unit * (3 + (hud->tower_lvl > 5 ? 4 : hud->tower_lvl / 2 + 1));
     int32_t tw_x0 = wall_sx - tw_w;
     int32_t tw_top = wall_top - tw_h;
-    zc_gbuf_stone_bricks(r, tw_x0, tw_top, tw_x0 + tw_w, wall_top - 1, unit / 2 + 4, 6, 154u, 162u, 180u, is_voxel);
-    zc_gbuf_wood(r, tw_x0 - 4, tw_top, tw_x0 + tw_w + 4, tw_top + unit, 4, 136u, 92u, 52u);
-    zc_gbuf_roof(r, tw_x0 - 6, tw_top, tw_w + 12, unit * 2, unit / 2 + 2, 68u, 92u, 148u);
-    if (hud->tower_fire_flash > 0) {
-        zc_gbuf_circle_emi(r, tw_x0 + tw_w + 6, tw_top + unit / 2, unit, 255u, 218u, 88u, 255u, 200u, 64u);
-        if (!is_voxel) {
-            zc_city_add_light(r, (float)(tw_x0 + tw_w + 6), (float)(tw_top + unit / 2), 62.0f, 195.0f, 1.0f, 0.78f, 0.30f, 2.5f);
+
+    if (use_painted) {
+        /* === PAINTED HD-2D CITY PLOTS (LEFT SIDE) === */
+        for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
+            int32_t pcx = (int32_t)(w * 6u / 100u) + si * ((wall_sx - (int32_t)(w * 17u / 100u)) / 4);
+            int32_t k = hud->slot_kind[si];
+            int32_t lv = hud->slot_lvl[si];
+            int32_t grow = (lv > 5 ? 5 : (lv > 0 ? lv - 1 : 0)) * (int32_t)(h / 240u);
+            if (k == ZC_BLD_EMPTY) {
+                int32_t bw_p = unit * 3 + 4;
+                zc_gbuf_wood(r, pcx - bw_p / 2 + 4, base_y - 6, pcx + bw_p / 2 - 4, base_y + 2, 4, 108u, 88u, 54u);
+                zc_gbuf_fill_rect(r, pcx - bw_p / 2 + 6, base_y - 16, pcx - bw_p / 2 + 9, base_y, 128u, 92u, 52u, 0, 0, 210u, 0u, 0, 0, 0);
+                zc_gbuf_fill_rect(r, pcx + bw_p / 2 - 9, base_y - 16, pcx + bw_p / 2 - 6, base_y, 128u, 92u, 52u, 0, 0, 210u, 0u, 0, 0, 0);
+            } else if (k == ZC_BLD_FARM) {
+                int32_t th = (int32_t)(h * 13u / 100u) + grow;
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_FARM, pcx, base_y, th, true);
+                zc_city_add_light(r, (float)pcx, (float)(base_y - th / 3), 48.0f, 118.0f, 1.0f, 0.72f, 0.28f, 0.95f);
+            } else if (k == ZC_BLD_LUMBER) {
+                int32_t th = (int32_t)(h * 12u / 100u) + grow;
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_LUMBER, pcx, base_y, th, true);
+                zc_city_add_light(r, (float)pcx, (float)(base_y - th / 3), 44.0f, 92.0f, 1.0f, 0.68f, 0.30f, 0.55f);
+            } else if (k == ZC_BLD_QUARRY) {
+                int32_t th = (int32_t)(h * 14u / 100u) + grow;
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_QUARRY, pcx, base_y, th, true);
+                zc_city_add_light(r, (float)pcx + 8.0f, (float)(base_y - th / 2), 48.0f, 108.0f, 1.0f, 0.66f, 0.28f, 0.65f);
+            } else if (k == ZC_BLD_BARRACKS) {
+                int32_t th = (int32_t)(h * 15u / 100u) + grow;
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_BARRACKS, pcx, base_y, th, true);
+                zc_city_add_light(r, (float)pcx, (float)(base_y - th / 3), 46.0f, 130.0f, 1.0f, 0.64f, 0.22f, 0.95f);
+            } else if (k == ZC_BLD_FORGE) {
+                int32_t th = (int32_t)(h * 14u / 100u) + grow;
+                int32_t flk = ((hud->tick / 3) & 3);
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_FORGE, pcx, base_y, th, true);
+                zc_city_add_light(r, (float)(pcx + 12), (float)(base_y - th / 4), 48.0f, 165.0f, 1.0f, 0.44f, 0.12f, 1.75f + 0.16f * (float)flk);
+            }
+        }
+
+        /* === PAINTED HD-2D WATCHTOWER & CURTAIN WALL GATEHOUSE === */
+        int32_t tower_th = (int32_t)(h * 45u / 100u);
+        int32_t tower_foot = (int32_t)(h * 75u / 100u);
+        int32_t wall_x_center = wall_sx - (int32_t)(w / 55u);
+        (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_WALL_TOWER, wall_x_center, tower_foot, tower_th, true);
+        tw_top = tower_foot - tower_th + (int32_t)(h / 18u);
+        tw_w = (int32_t)(w / 7u);
+        wall_top = tower_foot - (int32_t)(h * 20u / 100u);
+        wall_x0 = wall_sx - tw_w / 2;
+        zc_city_add_light(r, (float)(wall_sx + 10), (float)(tower_foot - (int32_t)(h / 10u)), 48.0f, 168.0f, 1.0f, 0.56f, 0.18f, 1.35f);
+        if (hud->tower_fire_flash > 0) {
+            int32_t fx = wall_sx + (int32_t)(w / 32u);
+            int32_t fy = wall_top - (int32_t)(h / 24u);
+            int32_t fr = unit / 4;
+            if (fr < 3) fr = 3;
+            zc_gbuf_circle_emi(r, fx, fy, fr, 255u, 214u, 96u, 224u, 152u, 48u);
+            zc_city_add_light(r, (float)fx, (float)fy, 48.0f, 130.0f, 1.0f, 0.72f, 0.24f, 1.45f);
+        }
+
+        /* Painted Archers perched cleanly on the crenellated wall ramparts & balcony */
+        int32_t draw_archers = hud->archers_count > 4 ? 4 : hud->archers_count;
+        int32_t arch_h = (int32_t)(h * 7u / 100u);
+        for (int32_t ai = 0; ai < draw_archers; ai++) {
+            int32_t ax = wall_x_center + 28;
+            int32_t ay = tower_foot - (int32_t)(h * 15u / 100u);
+            if (ai == 1) {
+                ax = wall_x_center + 54;
+                ay = tower_foot - (int32_t)(h * 15u / 100u);
+            } else if (ai == 2) {
+                ax = wall_x_center - 44;
+                ay = tower_foot - (int32_t)(h * 15u / 100u);
+            } else if (ai == 3) {
+                ax = wall_x_center - 4;
+                ay = tower_foot - (int32_t)(h * 27u / 100u);
+            }
+            (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_ARCHER, ax, ay, arch_h, false);
+        }
+
+        /* Entities sorted back-to-front by Z (painted HD-2D Knight / Raider / Elite!) */
+        uint32_t order[ZC_CITY_MAX_DRAW_ENTS];
+        uint32_t n = r->ent_count < ZC_CITY_MAX_DRAW_ENTS ? r->ent_count : ZC_CITY_MAX_DRAW_ENTS;
+        for (uint32_t i = 0u; i < n; i++) order[i] = i;
+        for (uint32_t i = 1u; i < n; i++) {
+            uint32_t key = order[i];
+            int32_t kz = r->ents[key].z_q16;
+            uint32_t j = i;
+            while (j > 0u && r->ents[order[j - 1u]].z_q16 > kz) {
+                order[j] = order[j - 1u];
+                j--;
+            }
+            order[j] = key;
+        }
+        for (uint32_t idx = 0u; idx < n; idx++) {
+            const ZcCityDrawEnt *e = &r->ents[order[idx]];
+            int32_t sx = zc_city_world_to_sx(e->x_q16, w);
+            int32_t sy = zc_city_depth_to_sy(e->z_q16, h) + (int32_t)(h / 18u);
+            int32_t bob = ((hud->tick / 5 + sx) & 1) ? -2 : 0;
+            if (e->kind == ZC_CITY_ENT_PROJECTILE) {
+                zc_gbuf_draw_unit(r, e, unit, hud->tick, false);
+            } else if (e->kind == ZC_CITY_ENT_DEFENDER) {
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_KNIGHT, sx, sy + bob, (int32_t)(h * 13u / 100u), true);
+            } else if (e->kind == ZC_CITY_ENT_ELITE) {
+                int32_t eh = (int32_t)(h * 19u / 100u);
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_ELITE, sx, sy + bob, eh, true);
+                zc_city_add_light(r, (float)sx, (float)(sy - eh / 2), 44.0f, 130.0f, 1.0f, 0.36f, 0.10f, 1.45f);
+            } else {
+                (void)zc_city_blit_sprite_asset(r, ZCH2_ASSET_RAIDER, sx, sy + bob, (int32_t)(h * 12u / 100u), true);
+            }
         }
     } else {
-        zc_gbuf_fill_rect(r, tw_x0 + tw_w / 2 - 2, tw_top + unit + 4, tw_x0 + tw_w / 2 + 2, tw_top + unit * 2, 24u, 28u, 40u, 0, 0, 220u, 0u, 0, 0, 0);
-    }
-
-    /* Draw Archers physically perched on top of the wall battlements */
-    int32_t draw_archers = hud->archers_count > 4 ? 4 : hud->archers_count;
-    for (int32_t ai = 0; ai < draw_archers; ai++) {
-        int32_t ax = wall_x0 + 10 + (ai % 2) * 18;
-        int32_t ay = wall_top - (ai / 2) * (unit * 2);
-        zc_gbuf_draw_wall_archer(r, ax, ay, unit, hud->tower_fire_flash > 0 && ai == 0, is_voxel);
-    }
-
-    /* Entities sorted back-to-front by Z */
-    uint32_t order[ZC_CITY_MAX_DRAW_ENTS];
-    uint32_t n = r->ent_count < ZC_CITY_MAX_DRAW_ENTS ? r->ent_count : ZC_CITY_MAX_DRAW_ENTS;
-    for (uint32_t i = 0u; i < n; i++) order[i] = i;
-    for (uint32_t i = 1u; i < n; i++) {
-        uint32_t key = order[i];
-        int32_t kz = r->ents[key].z_q16;
-        uint32_t j = i;
-        while (j > 0u && r->ents[order[j - 1u]].z_q16 > kz) {
-            order[j] = order[j - 1u];
-            j--;
+        /* LEFT SIDE — 5 BUILDABLE CITY PLOTS INSIDE THE WALL (Procedural / Voxel) */
+        for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
+            int32_t pcx = zc_city_plot_cx(si, w);
+            zc_gbuf_draw_city_plot(r, pcx, base_y, unit, hud->slot_kind[si], hud->slot_lvl[si], hud->tick, is_voxel);
+            if (hud->slot_kind[si] == ZC_BLD_FARM) {
+                int32_t fw = unit * 2 + 12, fh = unit - 2;
+                int32_t fx = pcx - fw / 2;
+                int32_t fy = road_y1 + 5;
+                if (fy + fh >= water_y - 2) fy = water_y - fh - 4;
+                zc_gbuf_wood(r, fx, fy, fx + fw, fy + fh, 4, 96u, 68u, 36u);
+                int32_t sway = ((hud->tick / 8 + si) & 1) ? 1 : -1;
+                for (int32_t sx_w = fx + 2; sx_w < fx + fw - 1; sx_w += 3) {
+                    uint8_t wr = (uint8_t)(224u + (zc_city_hash2d(sx_w, si) & 31u));
+                    zc_gbuf_fill_rect(r, sx_w + sway, fy - 4, sx_w + sway + 1, fy + fh - 3, wr, 192u, 52u, -24, -40, 200u, 10u, 24u, 18u, 0u);
+                }
+                if (((hud->tick / 6 + si) & 3) == 0) {
+                    zc_gbuf_fill_rect(r, pcx - 2, fy - 9, pcx + 2, fy - 6, 255u, 242u, 128u, 0, 0, 128u, 0u, 255u, 224u, 80u);
+                }
+            }
         }
-        order[j] = key;
+
+        /* REMPART & TOUR (stone masonry + iron portcullis + hoarding + slate roof + muzzle flash) */
+        zc_gbuf_stone_bricks(r, wall_x0, wall_top, wall_sx, base_y + unit * 2, unit, 7, 148u, 156u, 174u, is_voxel);
+        zc_gbuf_stone_bricks(r, wall_sx + 1, wall_top + 2, wall_sx + unit, base_y + unit * 2 - 2, 8, 7, 102u, 110u, 128u, is_voxel);
+        for (int32_t m = 0; m < 3; m++) {
+            int32_t mx = wall_x0 + m * (wall_w / 3) + 1;
+            zc_gbuf_stone_bricks(r, mx, wall_top - 8, mx + wall_w / 3 - 4, wall_top, 8, 4, 168u, 176u, 194u, is_voxel);
+        }
+        zc_gbuf_fill_rect(r, wall_x0 + 8, base_y - unit / 2, wall_sx - 6, base_y + unit * 2, 34u, 30u, 32u, 0, 0, 220u, 40u, 0, 0, 0);
+        for (int32_t gx = wall_x0 + 11; gx < wall_sx - 6; gx += 5) {
+            zc_gbuf_fill_rect(r, gx, base_y - unit / 2, gx + 1, base_y + unit * 2, 132u, 140u, 156u, 20, 0, 72u, 235u, 0, 0, 0);
+        }
+        zc_gbuf_torch(r, wall_sx + 4, base_y - unit, hud->tick, 9, 175.0f, is_voxel);
+
+        zc_gbuf_stone_bricks(r, tw_x0, tw_top, tw_x0 + tw_w, wall_top - 1, unit / 2 + 4, 6, 154u, 162u, 180u, is_voxel);
+        zc_gbuf_wood(r, tw_x0 - 4, tw_top, tw_x0 + tw_w + 4, tw_top + unit, 4, 136u, 92u, 52u);
+        zc_gbuf_roof(r, tw_x0 - 6, tw_top, tw_w + 12, unit * 2, unit / 2 + 2, 68u, 92u, 148u);
+        if (hud->tower_fire_flash > 0) {
+            zc_gbuf_circle_emi(r, tw_x0 + tw_w + 6, tw_top + unit / 2, unit, 255u, 218u, 88u, 255u, 200u, 64u);
+            if (!is_voxel) {
+                zc_city_add_light(r, (float)(tw_x0 + tw_w + 6), (float)(tw_top + unit / 2), 62.0f, 195.0f, 1.0f, 0.78f, 0.30f, 2.5f);
+            }
+        } else {
+            zc_gbuf_fill_rect(r, tw_x0 + tw_w / 2 - 2, tw_top + unit + 4, tw_x0 + tw_w / 2 + 2, tw_top + unit * 2, 24u, 28u, 40u, 0, 0, 220u, 0u, 0, 0, 0);
+        }
+
+        int32_t draw_archers = hud->archers_count > 4 ? 4 : hud->archers_count;
+        for (int32_t ai = 0; ai < draw_archers; ai++) {
+            int32_t ax = wall_x0 + 10 + (ai % 2) * 18;
+            int32_t ay = wall_top - (ai / 2) * (unit * 2);
+            zc_gbuf_draw_wall_archer(r, ax, ay, unit, hud->tower_fire_flash > 0 && ai == 0, is_voxel);
+        }
+
+        uint32_t order[ZC_CITY_MAX_DRAW_ENTS];
+        uint32_t n = r->ent_count < ZC_CITY_MAX_DRAW_ENTS ? r->ent_count : ZC_CITY_MAX_DRAW_ENTS;
+        for (uint32_t i = 0u; i < n; i++) order[i] = i;
+        for (uint32_t i = 1u; i < n; i++) {
+            uint32_t key = order[i];
+            int32_t kz = r->ents[key].z_q16;
+            uint32_t j = i;
+            while (j > 0u && r->ents[order[j - 1u]].z_q16 > kz) {
+                order[j] = order[j - 1u];
+                j--;
+            }
+            order[j] = key;
+        }
+        for (uint32_t idx = 0u; idx < n; idx++) {
+            zc_gbuf_draw_unit(r, &r->ents[order[idx]], unit, hud->tick, is_voxel);
+        }
     }
-    for (uint32_t idx = 0u; idx < n; idx++) {
-        zc_gbuf_draw_unit(r, &r->ents[order[idx]], unit, hud->tick, is_voxel);
-    }
+    uint32_t n = r->ent_count < ZC_CITY_MAX_DRAW_ENTS ? r->ent_count : ZC_CITY_MAX_DRAW_ENTS;
 
     /* Ambient particles (fireflies on farm side, rising torch embers on right) */
     if (!is_voxel && tier <= ZC_TIER_MEDIUM) {
@@ -1036,19 +1254,22 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     const float ldx = is_voxel ? -0.35f : 0.42f;
     const float ldy = is_voxel ? -0.78f : -0.58f;
     const float ldz = is_voxel ? 0.52f : 0.69f;
-    const float lcr = is_voxel ? 1.18f : 0.34f;
-    const float lcg = is_voxel ? 1.16f : 0.48f;
-    const float lcb = is_voxel ? 1.10f : 0.88f;
-    const float amr = is_voxel ? 0.46f : 0.14f;
-    const float amg = is_voxel ? 0.50f : 0.18f;
-    const float amb = is_voxel ? 0.54f : 0.30f;
+    const float lcr = is_voxel ? 1.18f : (use_painted ? 0.44f : 0.34f);
+    const float lcg = is_voxel ? 1.16f : (use_painted ? 0.50f : 0.48f);
+    const float lcb = is_voxel ? 1.10f : (use_painted ? 0.72f : 0.88f);
+    const float amr = is_voxel ? 0.46f : (use_painted ? 0.42f : 0.14f);
+    const float amg = is_voxel ? 0.50f : (use_painted ? 0.46f : 0.18f);
+    const float amb = is_voxel ? 0.54f : (use_painted ? 0.56f : 0.30f);
 
     uint32_t active_lights = do_point_lights ? r->light_count : 0u;
     for (uint32_t y = 0u; y < h; y++) {
         float fog_t = 0.0f;
-        if (do_fog && (int32_t)y >= horizon_y - (int32_t)(h / 5u) && (int32_t)y <= horizon_y + 18) {
+        if (do_fog) {
             float d = fabsf((float)((int32_t)y - horizon_y)) / (float)(h / 5u);
-            if (d < 1.0f) fog_t = (1.0f - d) * 0.28f;
+            if (d < 1.0f) {
+                float s = 1.0f - d;
+                fog_t = s * s * (use_painted ? 0.22f : 0.28f);
+            }
         }
         for (uint32_t x = 0u; x < w; x++) {
             size_t idx = (size_t)y * (size_t)w + (size_t)x;
@@ -1120,9 +1341,9 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
         /* Shoreline stone curb */
         for (uint32_t x = 0u; x < w; x++) {
             size_t o = ((size_t)water_y * (size_t)w + (size_t)x) * 3u;
-            r->hdr_rgb[o + 0u] = is_voxel ? 0.55f : 0.24f;
-            r->hdr_rgb[o + 1u] = is_voxel ? 0.72f : 0.34f;
-            r->hdr_rgb[o + 2u] = is_voxel ? 0.85f : 0.48f;
+            r->hdr_rgb[o + 0u] = is_voxel ? 0.55f : (use_painted ? 0.07f : 0.24f);
+            r->hdr_rgb[o + 1u] = is_voxel ? 0.72f : (use_painted ? 0.11f : 0.34f);
+            r->hdr_rgb[o + 2u] = is_voxel ? 0.85f : (use_painted ? 0.18f : 0.48f);
         }
         float time_phase = (float)hud->tick * 0.22f;
         for (uint32_t y = (uint32_t)water_y + 1u; y < h; y++) {
@@ -1136,11 +1357,18 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
             float tr = is_voxel ? 0.14f : 0.03f;
             float tg = is_voxel ? 0.36f : 0.08f;
             float tb = is_voxel ? 0.72f : 0.18f;
-            float shim = (sinf((float)dy * 0.85f - time_phase * 1.4f) > 0.90f) ? 0.12f : 0.0f;
             for (uint32_t x = 0u; x < w; x++) {
                 int32_t rx = (int32_t)x + wave_dx;
                 if (rx < 0) rx = 0;
                 if (rx >= (int32_t)w) rx = (int32_t)w - 1;
+                float shim = 0.0f;
+                if (use_painted) {
+                    float s = sinf((float)dy * 0.65f - time_phase * 1.3f) *
+                              sinf((float)x * 0.055f + (float)dy * 0.17f + time_phase * 0.4f);
+                    if (s > 0.65f) shim = (s - 0.65f) * 0.14f;
+                } else {
+                    if (sinf((float)dy * 0.85f - time_phase * 1.4f) > 0.90f) shim = 0.12f;
+                }
                 size_t so = ((size_t)ry * (size_t)w + (size_t)rx) * 3u;
                 size_t doff = ((size_t)y * (size_t)w + (size_t)x) * 3u;
                 r->hdr_rgb[doff + 0u] = r->hdr_rgb[so + 0u] * (1.0f - tint_k) + tr * tint_k + shim * 0.4f;
@@ -1220,8 +1448,8 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     }
 
     /* === PASS 5: ACES FILMIC TONE MAPPING + VIGNETTE + sRGB LUT === */
-    float exposure = is_voxel ? 1.00f : 1.15f;
-    float vig_str = is_voxel ? 0.0f : 0.28f;
+    float exposure = is_voxel ? 1.00f : (use_painted ? 1.08f : 1.15f);
+    float vig_str = is_voxel ? 0.0f : (use_painted ? 0.18f : 0.28f);
     for (uint32_t y = 0u; y < h; y++) {
         float vy = ((float)y / (float)h) * 2.0f - 1.0f;
         uint32_t by = y / 4u;
@@ -1266,14 +1494,34 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
         {178, 192, 212}, {88, 178, 248}, {255, 138, 52}
     };
     for (int32_t si = 0; si < ZC_CITY_NUM_SLOTS; si++) {
-        int32_t pcx = zc_city_plot_cx(si, w);
+        int32_t pcx = use_painted ? (int32_t)(w * 6u / 100u) + si * ((wall_sx - (int32_t)(w * 17u / 100u)) / 4)
+                                  : zc_city_plot_cx(si, w);
         int32_t k = hud->slot_kind[si];
         if (k < 0 || k > 5) k = 0;
         int32_t lv = hud->slot_lvl[si];
         int32_t bw_p = unit * 3 + 4;
         if (si == hud->selected_slot) {
-            zc_ldr_border(r->fb_rgb, w, h, pcx - bw_p / 2 - 3, base_y - unit * 4,
-                          pcx + bw_p / 2 + 3, base_y + 4, 255u, 224u, 88u);
+            int32_t sx0 = pcx - bw_p / 2 - 3;
+            int32_t sy0 = base_y - (use_painted ? (int32_t)(h * 15u / 100u) : unit * 4);
+            int32_t sx1 = pcx + bw_p / 2 + 3;
+            int32_t sy1 = base_y + 4;
+            if (use_painted) {
+                int32_t cl = 9;
+                /* Top-left */
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx0, sy0, sx0 + cl, sy0 + 1, 255u, 224u, 88u);
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx0, sy0, sx0 + 1, sy0 + cl, 255u, 224u, 88u);
+                /* Top-right */
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx1 - cl, sy0, sx1, sy0 + 1, 255u, 224u, 88u);
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx1 - 1, sy0, sx1, sy0 + cl, 255u, 224u, 88u);
+                /* Bottom-left */
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx0, sy1 - 1, sx0 + cl, sy1, 255u, 224u, 88u);
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx0, sy1 - cl, sx0 + 1, sy1, 255u, 224u, 88u);
+                /* Bottom-right */
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx1 - cl, sy1 - 1, sx1, sy1, 255u, 224u, 88u);
+                zc_ldr_fill_rect(r->fb_rgb, w, h, sx1 - 1, sy1 - cl, sx1, sy1, 255u, 224u, 88u);
+            } else {
+                zc_ldr_border(r->fb_rgb, w, h, sx0, sy0, sx1, sy1, 255u, 224u, 88u);
+            }
         }
         char plbl[32];
         if (k == ZC_BLD_EMPTY) {
@@ -1282,8 +1530,8 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
             snprintf(plbl, sizeof(plbl), "%s N.%d", k_bld_names[k], lv);
         }
         /* Stagger badge heights cleanly above every roof peak so adjacent badges NEVER collide */
-        int32_t by = (k == ZC_BLD_BARRACKS) ? (base_y - unit * 5 - 12) :
-                     ((si & 1) ? (base_y - unit * 4 - 22) : (base_y - unit * 4 - 6));
+        int32_t by = (k == ZC_BLD_BARRACKS) ? (base_y - unit * 5 - 26) :
+                     ((si & 1) ? (base_y - unit * 4 - 20) : (base_y - unit * 4 - 4));
         zc_city_draw_badge(r->fb_rgb, w, h, pcx, by, plbl,
                            240u, 246u, 255u, k_bld_col[k][0], k_bld_col[k][1], k_bld_col[k][2]);
     }

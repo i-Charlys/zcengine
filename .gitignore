@@ -7,6 +7,8 @@ build/
 *.dll
 *.ppm
 *.zcpack
+!assets/city_hd2d.zcpack
+assets/raw_*.png
 *.zcrepro
 __pycache__/
 *.pyc

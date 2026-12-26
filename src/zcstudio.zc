@@ -1,0 +1,150 @@
+// zcstudio.zc — Unified MIT-Safe Clean-Room Studio (Unreal + Unity + Godot + Blender)
+//
+// 100% Canonical ZC (--strict-syntax, zero malloc):
+//   --selftest                                      Verify all 4 clean-room pillars
+//   --render-studio <ui.ppm> --render-pathtrace <pt.ppm>
+//   --render-movie <out.avi> --wav <out.wav> --storyboard <sb.ppm> --frames <N>
+//   --mcp-server --port <P> --max-requests <N>
+
+import "std/env"
+import "std/io"
+
+extern "C" {
+    fn zcs_init() -> i32
+    fn zcs_selftest() -> i32
+    fn zcs_render_studio(studio_p: const *u8, studio_n: i64, pt_p: const *u8, pt_n: i64) -> i32
+    fn zcs_render_movie(avi_p: const *u8, avi_n: i64, wav_p: const *u8, wav_n: i64, sb_p: const *u8, sb_n: i64, frames: i32) -> i32
+    fn zcs_mcp_serve(port: i32, max_reqs: i32) -> i32
+    fn zcs_parse_int(s: const *u8, len: i64, fallback: i32) -> i32
+}
+
+fn out_ln(msg: const u8[]) {
+    _ := stdout_writeln(msg)
+}
+
+fn arg_get(idx: i32, dst: u8[]) -> i64 {
+    res := arg_copy(idx, dst)
+    switch res {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+fn bytes_eq(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> i64 {
+    if zcs_init() != 0i32 {
+        out_ln("{\"ok\":false,\"reason\":\"studio_init_failed\"}")
+        return 1
+    }
+    argc := args_count()
+    if argc < 2i32 {
+        return zcs_selftest() as i64
+    }
+
+    arg_buf := [0u8; 128]
+    val_buf := [0u8; 128]
+    ui_buf := [0u8; 256]
+    pt_buf := [0u8; 256]
+    avi_buf := [0u8; 256]
+    wav_buf := [0u8; 256]
+    sb_buf := [0u8; 256]
+    ui_len: i64 := 0
+    pt_len: i64 := 0
+    avi_len: i64 := 0
+    wav_len: i64 := 0
+    sb_len: i64 := 0
+    frames: i32 := 30i32
+    port: i32 := 18770i32
+    max_reqs: i32 := 4i32
+    want_self: bool := false
+    want_studio: bool := false
+    want_movie: bool := false
+    want_mcp: bool := false
+
+    i: i32 := 1i32
+    while i < argc {
+        alen := arg_get(i, arg_buf[0..128])
+        if alen >= 0 {
+            a := arg_buf[0..alen]
+            if bytes_eq(a, "--selftest") {
+                want_self = true
+                i = i + 1i32
+            } else if bytes_eq(a, "--render-studio") && i + 1i32 < argc {
+                want_studio = true
+                ui_len = arg_get(i + 1i32, ui_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--render-pathtrace") && i + 1i32 < argc {
+                pt_len = arg_get(i + 1i32, pt_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--render-movie") && i + 1i32 < argc {
+                want_movie = true
+                avi_len = arg_get(i + 1i32, avi_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--wav") && i + 1i32 < argc {
+                wav_len = arg_get(i + 1i32, wav_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--storyboard") && i + 1i32 < argc {
+                sb_len = arg_get(i + 1i32, sb_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--frames") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..128])
+                if vlen > 0 {
+                    frames = zcs_parse_int(as_bytes_ptr(val_buf[0..vlen]), vlen, 30i32)
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--mcp-server") {
+                want_mcp = true
+                i = i + 1i32
+            } else if bytes_eq(a, "--port") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..128])
+                if vlen > 0 {
+                    port = zcs_parse_int(as_bytes_ptr(val_buf[0..vlen]), vlen, 18770i32)
+                }
+                i = i + 2i32
+            } else if bytes_eq(a, "--max-requests") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..128])
+                if vlen > 0 {
+                    max_reqs = zcs_parse_int(as_bytes_ptr(val_buf[0..vlen]), vlen, 4i32)
+                }
+                i = i + 2i32
+            } else {
+                i = i + 1i32
+            }
+        } else {
+            i = i + 1i32
+        }
+    }
+
+    if want_self {
+        return zcs_selftest() as i64
+    }
+    if want_studio {
+        return zcs_render_studio(
+            as_bytes_ptr(ui_buf[0..ui_len]), ui_len,
+            as_bytes_ptr(pt_buf[0..pt_len]), pt_len,
+        ) as i64
+    }
+    if want_movie {
+        return zcs_render_movie(
+            as_bytes_ptr(avi_buf[0..avi_len]), avi_len,
+            as_bytes_ptr(wav_buf[0..wav_len]), wav_len,
+            as_bytes_ptr(sb_buf[0..sb_len]), sb_len,
+            frames,
+        ) as i64
+    }
+    if want_mcp {
+        return zcs_mcp_serve(port, max_reqs) as i64
+    }
+    return zcs_selftest() as i64
+}

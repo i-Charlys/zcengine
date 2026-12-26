@@ -35,7 +35,19 @@ extern "C" {
     fn zcd_win_poll_key() -> i32
     fn zcd_win_close()
     fn zcd_print_summary(phase_tag: i32, wave: i32, best_wave: i32, eq_wave: i32, gold: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, kills: i32)
+    fn zcd_audio_trigger(sfx_kind: i32, pan_milli: i32, gain_milli: i32)
+    fn zcd_studio_begin(avi_path: const *u8, avi_len: i64, wav_path: const *u8, wav_len: i64, sb_path: const *u8, sb_len: i64, total_frames: i32) -> i32
+    fn zcd_studio_capture_frame(frame_idx: i32, elite_alive: i32, wave: i32) -> i32
+    fn zcd_studio_finish() -> i32
+    fn zcd_parse_int(s: const *u8, len: i64, fallback: i32) -> i32
 }
+
+const SFX_BOW_TWANG: i32 := 1i32
+const SFX_SWORD_CLASH: i32 := 2i32
+const SFX_FORGE_ANVIL: i32 := 3i32
+const SFX_WAR_HORN: i32 := 4i32
+const SFX_ELITE_STOMP: i32 := 5i32
+const SFX_BUILD_HAMMER: i32 := 6i32
 
 const BLD_EMPTY: i32 := 0i32
 const BLD_FARM: i32 := 1i32
@@ -453,6 +465,9 @@ fn step_city_tick(st: &CityState) {
         st.wood = st.wood + 2i32 + lumber_l * 6i32
         st.stone = st.stone + 1i32 + quarry_l * 5i32
         st.econ_cd = 15i32
+        if forge_l > 0i32 && (st.tick % 45i32) == 0i32 {
+            zcd_audio_trigger(SFX_FORGE_ANVIL, -480i32, 420i32)
+        }
     }
 
     // 2. Auto-recruit troops at the Barracks using real city resources
@@ -487,6 +502,9 @@ fn step_city_tick(st: &CityState) {
             bounty := (6i32 + w * 3i32) * (if is_elite { 2i32 } else { 1i32 })
             kind := if is_elite { 1i32 } else { 0i32 }
             spawn_enemy_slot(SPAWN_ENEMY_X, ez, evx, ehp, edmg, bounty, kind)
+            if is_elite {
+                zcd_audio_trigger(SFX_ELITE_STOMP, 720i32, 650i32)
+            }
             st.wave_spawned = st.wave_spawned + 1i32
             st.spawn_cd = if w > 8i32 { 8i32 } else { 16i32 - w }
         }
@@ -508,6 +526,7 @@ fn step_city_tick(st: &CityState) {
         if found {
             admg := 16i32 + st.archers * (12i32 + forge_l * 10i32)
             spawn_bolt_slot(WALL_X, best_z, 38000i32, admg, 35i32)
+            zcd_audio_trigger(SFX_BOW_TWANG, -80i32, 420i32)
             st.tower_flash = 3i32
             acd := 18i32 - st.archers
             if acd < 5i32 {
@@ -560,6 +579,7 @@ fn step_city_tick(st: &CityState) {
                         if d.atk_cd <= 0i32 {
                             e.hp = e.hp - d.dmg
                             d.atk_cd = 12i32
+                            zcd_audio_trigger(SFX_SWORD_CLASH, 320i32, 440i32)
                             if e.hp <= 0i32 {
                                 e.hp = 0i32
                                 st.gold = st.gold + e.bounty
@@ -763,6 +783,38 @@ fn cmd_verify_equilibrium() -> i64 {
     0
 }
 
+fn cmd_render_video(st: &CityState, total_frames: i32) -> i64 {
+    zcd_audio_trigger(SFX_WAR_HORN, 120i32, 480i32)
+
+    f: i32 := 0i32
+    while f < total_frames {
+        step_city_tick(st)
+        if f == 30i32 {
+            zcd_audio_trigger(SFX_WAR_HORN, 0i32, 520i32)
+        }
+        if f == 52i32 || f == 66i32 {
+            zcd_audio_trigger(SFX_ELITE_STOMP, 580i32, 720i32)
+        }
+        if f == 12i32 {
+            zcd_audio_trigger(SFX_BUILD_HAMMER, -520i32, 480i32)
+        }
+        render_city(st, -1i32)
+        elite_alive: i32 := 0i32
+        for e in Enemies.Alive {
+            if e.hp > 0i32 && e.kind == 1i32 {
+                elite_alive = 1i32
+            }
+        }
+        if zcd_studio_capture_frame(f, elite_alive, st.wave) != 0i32 {
+            out_ln("{\"ok\":false,\"reason\":\"studio_capture_failed\"}")
+            return 3
+        }
+        f = f + 1i32
+    }
+    rc := zcd_studio_finish()
+    rc as i64
+}
+
 fn cmd_interactive(init_style: i32) -> i64 {
     if zcd_init() != 0i32 {
         return 1
@@ -847,7 +899,15 @@ fn main() -> i64 {
     init_style: i32 := 0i32
     arg_buf := [0u8; 128]
     val_buf := [0u8; 128]
+    avi_buf := [0u8; 256]
+    wav_buf := [0u8; 256]
+    sb_buf := [0u8; 256]
+    avi_len: i64 := 0
+    wav_len: i64 := 0
+    sb_len: i64 := 0
+    vid_frames: i32 := 90i32
     want_verify: bool := false
+    want_video: bool := false
     i: i32 := 1i32
     while i < argc {
         alen := arg_get(i, arg_buf[0..128])
@@ -856,6 +916,22 @@ fn main() -> i64 {
             if bytes_eq(a, "--verify-equilibrium") {
                 want_verify = true
                 i = i + 1i32
+            } else if bytes_eq(a, "--render-video") && i + 1i32 < argc {
+                want_video = true
+                avi_len = arg_get(i + 1i32, avi_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--wav") && i + 1i32 < argc {
+                wav_len = arg_get(i + 1i32, wav_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--storyboard") && i + 1i32 < argc {
+                sb_len = arg_get(i + 1i32, sb_buf[0..256])
+                i = i + 2i32
+            } else if bytes_eq(a, "--frames") && i + 1i32 < argc {
+                vlen := arg_get(i + 1i32, val_buf[0..128])
+                if vlen > 0 {
+                    vid_frames = zcd_parse_int(as_bytes_ptr(val_buf[0..vlen]), vlen, 90i32)
+                }
+                i = i + 2i32
             } else if bytes_eq(a, "--style") && i + 1i32 < argc {
                 vlen := arg_get(i + 1i32, val_buf[0..128])
                 if vlen > 0 {
@@ -868,6 +944,32 @@ fn main() -> i64 {
         } else {
             i = i + 1i32
         }
+    }
+    if want_video {
+        if zcd_init() != 0i32 {
+            return 1
+        }
+        zcd_set_style(0i32)
+        st := make_initial_city()
+        st.style = 0i32
+        start_wave(&st, 1i32)
+        // Fast-forward deterministic simulation to vibrant Wave 10 battle state
+        for t in 0..2920 {
+            if (t % 50) == 0 {
+                develop_city_and_army(&st)
+            }
+            step_city_tick(&st)
+        }
+        if zcd_studio_begin(
+            as_bytes_ptr(avi_buf[0..avi_len]), avi_len,
+            as_bytes_ptr(wav_buf[0..wav_len]), wav_len,
+            as_bytes_ptr(sb_buf[0..sb_len]), sb_len,
+            vid_frames,
+        ) != 0i32 {
+            out_ln("{\"ok\":false,\"reason\":\"studio_begin_failed\"}")
+            return 2
+        }
+        return cmd_render_video(&st, vid_frames)
     }
     if want_verify {
         return cmd_verify_equilibrium()
