@@ -1,0 +1,690 @@
+// city_defense.zc — ZCEngine 2.5D Infinite-Wave City Defense
+//
+// 100% Canonical ZC (--strict-syntax, zero malloc, zero floats in simulation):
+//   - Left side (x < 0): City Keep, Farms (passive gold/sec), Barracks (defender squads)
+//   - Center (x = 0): City Wall + Defense Tower
+//   - Right side (x > 0 -> 0): Infinite scaling enemy waves (normal + elites)
+//   - Equilibrium loop: defeating wave W advances to W+1; if wave W overwhelms the wall,
+//     the city repairs and stabilizes on wave max(1, W-1) to farm gold until upgrades break
+//     the equilibrium and push further!
+
+import "std/env"
+import "std/io"
+
+extern "C" {
+    fn zcd_init() -> i32
+    fn zcd_draw_reset()
+    fn zcd_draw_push(x_q16: i32, z_q16: i32, hp: i32, max_hp: i32, kind: i32)
+    fn zcd_render_frame(wave: i32, best_wave: i32, eq_wave: i32, gold: i32, gold_per_sec: i32, wall_hp: i32, wall_max_hp: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, enemies_alive: i32, defenders_alive: i32, eq_hold: i32, tick: i32, tier: i32, fire_flash: i32, filmstrip_slot: i32) -> i32
+    fn zcd_save_frame_ppm(path: const *u8, plen: i64) -> i32
+    fn zcd_save_filmstrip_ppm(path: const *u8, plen: i64) -> i32
+    fn zcd_win_open() -> i32
+    fn zcd_win_present()
+    fn zcd_win_poll_key() -> i32
+    fn zcd_win_close()
+    fn zcd_print_summary(phase_tag: i32, wave: i32, best_wave: i32, eq_wave: i32, gold: i32, farm_lvl: i32, tower_lvl: i32, wall_lvl: i32, army_lvl: i32, kills: i32)
+    fn zcd_parse_int(s: const *u8, len: i64, fallback: i32) -> i32
+}
+
+const Q1: i32 := 65536i32
+const WALL_X: i32 := 32768i32 // x = +0.5 in front of wall
+const SPAWN_ENEMY_X: i32 := 720896i32 // x = +11.0 (right edge)
+const SPAWN_DEF_X: i32 := -131072i32 // x = -2.0 (barracks on left)
+const MAX_DEF_X: i32 := 163840i32 // x = +2.5 patrol line
+
+// Anti-OOP SoA tables (zero classes, zero heap)
+table Enemies [cap 256] {
+    state Alive {
+        x: i32,
+        z: i32,
+        vx: i32,
+        hp: i32,
+        max_hp: i32,
+        dmg: i32,
+        bounty: i32,
+        kind: i32,
+        atk_cd: i32,
+    }
+    state Dead {
+        x: i32,
+    }
+}
+
+table Defenders [cap 64] {
+    state Alive {
+        x: i32,
+        z: i32,
+        hp: i32,
+        max_hp: i32,
+        dmg: i32,
+        atk_cd: i32,
+    }
+    state Dead {
+        x: i32,
+    }
+}
+
+table Bolts [cap 128] {
+    state Flying {
+        x: i32,
+        z: i32,
+        vx: i32,
+        dmg: i32,
+        ttl: i32,
+    }
+    state Done {
+        x: i32,
+    }
+}
+
+struct CityState {
+    wave: i32,
+    best_wave: i32,
+    eq_wave: i32,
+    eq_hold: i32,
+    gold: i32,
+    wall_hp: i32,
+    wall_max_hp: i32,
+    farm_lvl: i32,
+    tower_lvl: i32,
+    wall_lvl: i32,
+    army_lvl: i32,
+    tower_cd: i32,
+    tower_flash: i32,
+    spawn_cd: i32,
+    wave_to_spawn: i32,
+    wave_spawned: i32,
+    def_cd: i32,
+    farm_cd: i32,
+    kills: i32,
+    tick: i32,
+    tier: i32,
+}
+
+fn out_ln(msg: const u8[]) {
+    _ := stdout_writeln(msg)
+}
+
+fn arg_get(idx: i32, dst: u8[]) -> i64 {
+    res := arg_copy(idx, dst)
+    switch res {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+fn bytes_eq(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn make_initial_city() -> CityState {
+    CityState {
+        wave: 1i32,
+        best_wave: 1i32,
+        eq_wave: 0i32,
+        eq_hold: 0i32,
+        gold: 40i32,
+        wall_hp: 260i32,
+        wall_max_hp: 260i32,
+        farm_lvl: 1i32,
+        tower_lvl: 1i32,
+        wall_lvl: 1i32,
+        army_lvl: 1i32,
+        tower_cd: 0i32,
+        tower_flash: 0i32,
+        spawn_cd: 1i32,
+        wave_to_spawn: 6i32,
+        wave_spawned: 0i32,
+        def_cd: 20i32,
+        farm_cd: 20i32,
+        kills: 0i32,
+        tick: 0i32,
+        tier: 0i32,
+    }
+}
+
+fn clear_all_enemies() {
+    for e in Enemies.Alive {
+        e.hp = 0i32
+    }
+}
+
+fn start_wave(st: &CityState, w: i32) {
+    st.wave = w
+    if w > st.best_wave {
+        st.best_wave = w
+    }
+    st.wave_to_spawn = 4i32 + w * 2i32
+    if st.wave_to_spawn > 48i32 {
+        st.wave_to_spawn = 48i32
+    }
+    st.wave_spawned = 0i32
+    st.spawn_cd = 2i32
+}
+
+fn farm_cost(lvl: i32) -> i32 {
+    30i32 + lvl * 25i32
+}
+
+fn tower_cost(lvl: i32) -> i32 {
+    35i32 + lvl * 30i32
+}
+
+fn wall_cost(lvl: i32) -> i32 {
+    30i32 + lvl * 25i32
+}
+
+fn army_cost(lvl: i32) -> i32 {
+    40i32 + lvl * 35i32
+}
+
+fn try_upgrade_farm(st: &CityState) -> bool {
+    c := farm_cost(st.farm_lvl)
+    if st.gold >= c {
+        st.gold = st.gold - c
+        st.farm_lvl = st.farm_lvl + 1i32
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+fn try_upgrade_tower(st: &CityState) -> bool {
+    c := tower_cost(st.tower_lvl)
+    if st.gold >= c {
+        st.gold = st.gold - c
+        st.tower_lvl = st.tower_lvl + 1i32
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+fn try_upgrade_wall(st: &CityState) -> bool {
+    c := wall_cost(st.wall_lvl)
+    if st.gold >= c {
+        st.gold = st.gold - c
+        st.wall_lvl = st.wall_lvl + 1i32
+        st.wall_max_hp = 260i32 + (st.wall_lvl - 1i32) * 140i32
+        st.wall_hp = st.wall_max_hp
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+fn try_upgrade_army(st: &CityState) -> bool {
+    c := army_cost(st.army_lvl)
+    if st.gold >= c {
+        st.gold = st.gold - c
+        st.army_lvl = st.army_lvl + 1i32
+        st.eq_hold = 0i32
+        return true
+    }
+    false
+}
+
+fn spawn_enemy_slot(x: i32, z: i32, vx: i32, hp: i32, dmg: i32, bounty: i32, kind: i32) {
+    reused := false
+    for e in Enemies.Alive {
+        if !reused && e.hp <= 0i32 {
+            e.x = x
+            e.z = z
+            e.vx = vx
+            e.hp = hp
+            e.max_hp = hp
+            e.dmg = dmg
+            e.bounty = bounty
+            e.kind = kind
+            e.atk_cd = 0i32
+            reused = true
+        }
+    }
+    if !reused && Enemies.Alive.count() < 250 {
+        _he := Enemies.spawn_Alive(x, z, vx, hp, hp, dmg, bounty, kind, 0i32)
+    }
+}
+
+fn spawn_defender_slot(x: i32, z: i32, hp: i32, dmg: i32) {
+    reused := false
+    for d in Defenders.Alive {
+        if !reused && d.hp <= 0i32 {
+            d.x = x
+            d.z = z
+            d.hp = hp
+            d.max_hp = hp
+            d.dmg = dmg
+            d.atk_cd = 0i32
+            reused = true
+        }
+    }
+    if !reused && Defenders.Alive.count() < 60 {
+        _hd := Defenders.spawn_Alive(x, z, hp, hp, dmg, 0i32)
+    }
+}
+
+fn spawn_bolt_slot(x: i32, z: i32, vx: i32, dmg: i32, ttl: i32) {
+    reused := false
+    for b in Bolts.Flying {
+        if !reused && b.ttl <= 0i32 {
+            b.x = x
+            b.z = z
+            b.vx = vx
+            b.dmg = dmg
+            b.ttl = ttl
+            reused = true
+        }
+    }
+    if !reused && Bolts.Flying.count() < 120 {
+        _hb := Bolts.spawn_Flying(x, z, vx, dmg, ttl)
+    }
+}
+
+fn count_alive_enemies() -> i32 {
+    c: i32 := 0i32
+    for e in Enemies.Alive {
+        if e.hp > 0i32 {
+            c = c + 1i32
+        }
+    }
+    c
+}
+
+fn count_alive_defenders() -> i32 {
+    c: i32 := 0i32
+    for d in Defenders.Alive {
+        if d.hp > 0i32 {
+            c = c + 1i32
+        }
+    }
+    c
+}
+
+fn step_city_tick(st: &CityState) {
+    st.tick = st.tick + 1i32
+    if st.tower_flash > 0i32 {
+        st.tower_flash = st.tower_flash - 1i32
+    }
+
+    // 1. LEFT SIDE: Farm income (passive gold generation)
+    st.farm_cd = st.farm_cd - 1i32
+    if st.farm_cd <= 0i32 {
+        st.gold = st.gold + 4i32 + st.farm_lvl * 5i32
+        st.farm_cd = 15i32
+    }
+
+    // 2. LEFT SIDE: Barracks spawns defender squads up to cap (2 + army_lvl)
+    max_defs := 2i32 + st.army_lvl
+    if max_defs > 14i32 {
+        max_defs = 14i32
+    }
+    st.def_cd = st.def_cd - 1i32
+    if st.def_cd <= 0i32 && count_alive_defenders() < max_defs {
+        dz := (((st.tick * 17i32) % 5i32) - 2i32) * 20000i32
+        dhp := 55i32 + st.army_lvl * 30i32
+        ddmg := 9i32 + st.army_lvl * 5i32
+        spawn_defender_slot(SPAWN_DEF_X, dz, dhp, ddmg)
+        st.def_cd = 45i32
+    }
+
+    // 3. RIGHT SIDE: Spawn enemies for current wave (always marching right -> left)
+    if st.wave_spawned < st.wave_to_spawn {
+        st.spawn_cd = st.spawn_cd - 1i32
+        if st.spawn_cd <= 0i32 {
+            w := st.wave
+            is_elite := (w >= 2i32) && ((st.wave_spawned % 5i32) == 4i32)
+            base_hp := 30i32 + w * 26i32 + w * w * 10i32
+            ehp := if is_elite { base_hp * 2i32 } else { base_hp }
+            edmg := (8i32 + w * 5i32) * (if is_elite { 2i32 } else { 1i32 })
+            evx := (0i32 - (5600i32 + w * 380i32))
+            if evx < -14000i32 {
+                evx = -14000i32
+            }
+            ez := (((st.wave_spawned * 3i32 + w) % 5i32) - 2i32) * 22000i32
+            bounty := (6i32 + w * 3i32) * (if is_elite { 2i32 } else { 1i32 })
+            kind := if is_elite { 1i32 } else { 0i32 }
+            spawn_enemy_slot(SPAWN_ENEMY_X, ez, evx, ehp, edmg, bounty, kind)
+            st.wave_spawned = st.wave_spawned + 1i32
+            st.spawn_cd = if w > 8i32 { 8i32 } else { 16i32 - w }
+        }
+    }
+
+    // 4. CENTER: Watchtower fires bolts at closest alive enemy
+    st.tower_cd = st.tower_cd - 1i32
+    if st.tower_cd <= 0i32 {
+        best_x: i32 := 2000000i32
+        best_z: i32 := 0i32
+        found: bool := false
+        for e in Enemies.Alive {
+            if e.hp > 0i32 && e.x < best_x {
+                best_x = e.x
+                best_z = e.z
+                found = true
+            }
+        }
+        if found {
+            tdmg := 18i32 + st.tower_lvl * 16i32 + st.tower_lvl * st.tower_lvl * 3i32
+            spawn_bolt_slot(WALL_X, best_z, 38000i32, tdmg, 35i32)
+            st.tower_flash = 3i32
+            cd := 16i32 - st.tower_lvl
+            if cd < 5i32 {
+                cd = 5i32
+            }
+            st.tower_cd = cd
+        }
+    }
+
+    // 5. Advance Bolts & apply hits to enemies
+    for b in Bolts.Flying {
+        if b.ttl > 0i32 {
+            b.x = b.x + b.vx
+            b.ttl = b.ttl - 1i32
+            for e in Enemies.Alive {
+                if b.ttl > 0i32 && e.hp > 0i32 {
+                    dx := e.x - b.x
+                    if dx < 0i32 {
+                        dx = 0i32 - dx
+                    }
+                    if dx < 28000i32 {
+                        e.hp = e.hp - b.dmg
+                        b.ttl = 0i32
+                        if e.hp <= 0i32 {
+                            e.hp = 0i32
+                            st.gold = st.gold + e.bounty
+                            st.kills = st.kills + 1i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Advance Defenders (left -> patrol line) & melee combat
+    for d in Defenders.Alive {
+        if d.hp > 0i32 {
+            if d.atk_cd > 0i32 {
+                d.atk_cd = d.atk_cd - 1i32
+            }
+            engaged: bool := false
+            for e in Enemies.Alive {
+                if !engaged && e.hp > 0i32 {
+                    dx := e.x - d.x
+                    if dx < 0i32 {
+                        dx = 0i32 - dx
+                    }
+                    if dx < 32000i32 {
+                        engaged = true
+                        if d.atk_cd <= 0i32 {
+                            e.hp = e.hp - d.dmg
+                            d.atk_cd = 12i32
+                            if e.hp <= 0i32 {
+                                e.hp = 0i32
+                                st.gold = st.gold + e.bounty
+                                st.kills = st.kills + 1i32
+                            }
+                        }
+                    }
+                }
+            }
+            if !engaged && d.x < MAX_DEF_X {
+                d.x = d.x + 5200i32
+            }
+        }
+    }
+
+    // 7. Advance Enemies (right -> wall) & attack defenders or wall
+    for e in Enemies.Alive {
+        if e.hp > 0i32 {
+            if e.atk_cd > 0i32 {
+                e.atk_cd = e.atk_cd - 1i32
+            }
+            blocked: bool := false
+            for d in Defenders.Alive {
+                if !blocked && d.hp > 0i32 {
+                    dx := e.x - d.x
+                    if dx < 0i32 {
+                        dx = 0i32 - dx
+                    }
+                    if dx < 32000i32 {
+                        blocked = true
+                        if e.atk_cd <= 0i32 {
+                            d.hp = d.hp - e.dmg
+                            e.atk_cd = 16i32
+                            if d.hp < 0i32 {
+                                d.hp = 0i32
+                            }
+                        }
+                    }
+                }
+            }
+            if !blocked {
+                if e.x > WALL_X {
+                    e.x = e.x + e.vx
+                    if e.x < WALL_X {
+                        e.x = WALL_X
+                    }
+                } else {
+                    if e.atk_cd <= 0i32 {
+                        st.wall_hp = st.wall_hp - e.dmg
+                        e.atk_cd = 18i32
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Equilibrium / Wave Progression Rule
+    if st.wall_hp <= 0i32 {
+        // Wall breached -> stabilize on previous equilibrium wave (no punitive Game Over!)
+        eq := if st.wave > 1i32 { st.wave - 1i32 } else { 1i32 }
+        st.eq_wave = eq
+        st.eq_hold = 1i32
+        st.wall_hp = st.wall_max_hp
+        clear_all_enemies()
+        start_wave(st, eq)
+    } else if st.wave_spawned >= st.wave_to_spawn && count_alive_enemies() == 0i32 {
+        // Wave cleared!
+        st.gold = st.gold + 15i32 + st.wave * 8i32
+        if st.eq_hold == 1i32 {
+            // Farming equilibrium wave until player buys an upgrade
+            start_wave(st, st.wave)
+        } else {
+            // Push to next stronger wave!
+            next_w := st.wave + 1i32
+            st.wall_hp = st.wall_hp + st.wall_max_hp / 5i32
+            if st.wall_hp > st.wall_max_hp {
+                st.wall_hp = st.wall_max_hp
+            }
+            start_wave(st, next_w)
+        }
+    }
+}
+
+fn render_city(st: &CityState, film_slot: i32) {
+    zcd_draw_reset()
+    for d in Defenders.Alive {
+        if d.hp > 0i32 {
+            zcd_draw_push(d.x, d.z, d.hp, d.max_hp, 2i32)
+        }
+    }
+    for e in Enemies.Alive {
+        if e.hp > 0i32 {
+            zcd_draw_push(e.x, e.z, e.hp, e.max_hp, e.kind)
+        }
+    }
+    for b in Bolts.Flying {
+        if b.ttl > 0i32 {
+            zcd_draw_push(b.x, b.z, 1i32, 1i32, 3i32)
+        }
+    }
+    gps := (4i32 + st.farm_lvl * 5i32) * 4i32
+    _rc := zcd_render_frame(
+        st.wave,
+        st.best_wave,
+        st.eq_wave,
+        st.gold,
+        gps,
+        st.wall_hp,
+        st.wall_max_hp,
+        st.farm_lvl,
+        st.tower_lvl,
+        st.wall_lvl,
+        st.army_lvl,
+        count_alive_enemies(),
+        count_alive_defenders(),
+        st.eq_hold,
+        st.tick,
+        st.tier,
+        st.tower_flash,
+        film_slot,
+    )
+}
+
+fn spend_smart_upgrades(st: &CityState) {
+    // Balanced upgrade loop: Farm -> Tower -> Wall -> Army
+    for _k in 0..8 {
+        bought := false
+        if st.farm_lvl <= st.tower_lvl && try_upgrade_farm(st) {
+            bought = true
+        } else if try_upgrade_tower(st) {
+            bought = true
+        } else if try_upgrade_wall(st) {
+            bought = true
+        } else if try_upgrade_army(st) {
+            bought = true
+        }
+        if !bought {
+            stop
+        }
+    }
+}
+
+fn cmd_verify_equilibrium() -> i64 {
+    if zcd_init() != 0i32 {
+        return 1
+    }
+    st := make_initial_city()
+    start_wave(&st, 1i32)
+
+    // Phase 1: 1400 ticks WITHOUT upgrades -> reaches natural equilibrium wave & farms gold
+    for t in 0..1400 {
+        step_city_tick(&st)
+        if t == 120 || t == 450 || t == 900 || t == 1399 {
+            slot: i32 := if t == 120 { 0i32 } else if t == 450 { 1i32 } else if t == 900 { 2i32 } else { 3i32 }
+            render_city(&st, slot)
+        }
+    }
+    base_best := st.best_wave
+    base_eq := st.eq_wave
+    zcd_print_summary(0i32, st.wave, st.best_wave, st.eq_wave, st.gold, st.farm_lvl, st.tower_lvl, st.wall_lvl, st.army_lvl, st.kills)
+
+    // Phase 2: Spend farmed gold on upgrades & push 1400 ticks further -> must break equilibrium!
+    for t in 0..1400 {
+        if (t % 60) == 0 {
+            spend_smart_upgrades(&st)
+        }
+        step_city_tick(&st)
+        if t == 200 || t == 550 || t == 950 || t == 1399 {
+            slot: i32 := if t == 200 { 4i32 } else if t == 550 { 5i32 } else if t == 950 { 6i32 } else { 7i32 }
+            render_city(&st, slot)
+        }
+    }
+    zcd_print_summary(1i32, st.wave, st.best_wave, st.eq_wave, st.gold, st.farm_lvl, st.tower_lvl, st.wall_lvl, st.army_lvl, st.kills)
+
+    _s1 := zcd_save_frame_ppm(as_bytes_ptr("/tmp/zc_city_final.ppm"), 22)
+    _s2 := zcd_save_filmstrip_ppm(as_bytes_ptr("/tmp/zc_city_filmstrip.ppm"), 26)
+
+    if base_eq <= 0i32 || st.best_wave <= base_best {
+        out_ln("{\"ok\":false,\"reason\":\"equilibrium_or_upgrade_push_not_observed\"}")
+        return 2
+    }
+    out_ln("{\"ok\":true,\"equilibrium_reached\":true,\"upgrades_broke_equilibrium\":true,\"captures\":[\"/tmp/zc_city_final.ppm\",\"/tmp/zc_city_filmstrip.ppm\"]}")
+    0
+}
+
+fn cmd_interactive() -> i64 {
+    if zcd_init() != 0i32 {
+        return 1
+    }
+    if zcd_win_open() != 1i32 {
+        out_ln("{\"info\":\"No SDL2 display available; falling back to --verify-equilibrium\"}")
+        return cmd_verify_equilibrium()
+    }
+    st := make_initial_city()
+    start_wave(&st, 1i32)
+    snap_e := Enemies.snapshot()
+    snap_d := Defenders.snapshot()
+    snap_b := Bolts.snapshot()
+    snap_st := st
+    paused: bool := false
+
+    frame_i: i64 := 0
+    while frame_i < 2_000_000_000 {
+        frame_i += 1
+        key := zcd_win_poll_key()
+        if key == 1i32 {
+            stop
+        } else if key == 2i32 {
+            _ := try_upgrade_farm(&st)
+        } else if key == 3i32 {
+            _ := try_upgrade_tower(&st)
+        } else if key == 4i32 {
+            _ := try_upgrade_wall(&st)
+        } else if key == 5i32 {
+            _ := try_upgrade_army(&st)
+        } else if key == 6i32 {
+            st.tier = (st.tier + 1i32) % 5i32
+        } else if key == 7i32 {
+            // Time-Travel Rewind to last checkpoint!
+            Enemies.restore(snap_e)
+            Defenders.restore(snap_d)
+            Bolts.restore(snap_b)
+            st = snap_st
+        } else if key == 8i32 {
+            paused = !paused
+        }
+
+        if !paused {
+            if (st.tick % 180i32) == 0i32 {
+                snap_e = Enemies.snapshot()
+                snap_d = Defenders.snapshot()
+                snap_b = Bolts.snapshot()
+                snap_st = st
+            }
+            step_city_tick(&st)
+        }
+        render_city(&st, -1i32)
+        zcd_win_present()
+    }
+    zcd_win_close()
+    0
+}
+
+fn main() -> i64 {
+    argc := args_count()
+    if argc < 2i32 {
+        return cmd_interactive()
+    }
+    cmd_buf := [0u8; 128]
+    clen := arg_get(1i32, cmd_buf[0..128])
+    if clen < 0 {
+        return 1
+    }
+    cmd := cmd_buf[0..clen]
+    if bytes_eq(cmd, "--verify-equilibrium") {
+        return cmd_verify_equilibrium()
+    }
+    if bytes_eq(cmd, "--play") {
+        return cmd_interactive()
+    }
+    out_ln("Usage: city_defense [--play|--verify-equilibrium]")
+    0
+}

@@ -49,6 +49,17 @@ Run individual commands:
 
 On a desktop GPU system (e.g., CachyOS + NVIDIA TITAN RTX), `--doctor` automatically loads `libvulkan.so.1` via `dlopen` and reports the physical GPU, Vulkan API version, and `timestampPeriod`.
 
+## Included Game PoC: City Defense 2.5D ([src/city_defense.zc](src/city_defense.zc))
+
+- **2.5D side-perspective**: left side = Keep, Farms (passive gold/s) & Barracks (defender squads); center = Wall & Defense Tower; right side = infinite scaling enemy waves (normal + elites) marching right → left.
+- **Equilibrium & Push Loop**: clearing wave `W` advances to `W+1`; if a wave breaches the wall, the city repairs and stabilizes on `max(1, W-1)` to farm gold until you buy upgrades (`[1]` Farm, `[2]` Tower, `[3]` Wall, `[4]` Army) to break the equilibrium and push further (`[Q]` cycles quality tiers live, `[R]` rewinds via Time-Travel `.snapshot()`/`.restore()`).
+- Opens a live interactive SDL2 window automatically via `dlopen` when `libSDL2-2.0.so.0` is available (falls back cleanly to `--verify-equilibrium` on headless hosts):
+
+```bash
+./build/city_defense --play                 # Interactive 2.5D window (CachyOS/Desktop)
+./build/city_defense --verify-equilibrium   # Deterministic headless balance proof + PPM captures
+```
+
 ## License
 
 MIT

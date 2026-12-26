@@ -11,7 +11,7 @@ rm -rf "$CAP_DIR"
 mkdir -p "$CAP_DIR" build
 
 echo "=== [1/7] Zero-malloc audit on runtime/ ==="
-if grep -En '\b(malloc|calloc|realloc|free)\s*\(' runtime/zc_eng_*.h runtime/zc_eng_shim.c | grep -vE ':[0-9]+:[[:space:]]*(\*|//)'; then
+if grep -En '\b(malloc|calloc|realloc|free)\s*\(' runtime/zc_*.h runtime/zc_*_shim.c | grep -vE ':[0-9]+:[[:space:]]*(\*|//)'; then
     echo "[FAIL] Forbidden heap allocation call detected in runtime/"
     exit 1
 fi
@@ -50,7 +50,7 @@ done
 ./build/zcengine --verify-tiers
 ./build/zcengine --ab-bench
 
-echo "=== [7/7] Local HTTP MCP server smoke test ==="
+echo "=== [7/8] Local HTTP MCP server smoke test ==="
 MCP_PORT=18765
 ./build/zcengine --mcp-server --port "$MCP_PORT" --max-requests 4 > "$CAP_DIR/mcp.log" 2>&1 &
 MCP_PID=$!
@@ -81,5 +81,14 @@ assert r3["result"]["structured"]["active_tier"] == "potato", r3
 print("[PASS] MCP HTTP server verified:", names)
 EOF
 wait "$MCP_PID" || true
+
+echo "=== [8/8] City Defense 2.5D build, format, UBSan & equilibrium check ==="
+cc -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -c runtime/zc_city_shim.c -o build/zc_city_shim.o
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
+    -c runtime/zc_city_shim.c -o build/zc_city_shim_ubsan.o
+PYTHONPATH="$ZC_ROOT" "$PYTHON" -m zclang --strict-syntax --opt O3 \
+    src/city_defense.zc runtime/zc_city_shim.c -o build/city_defense
+PYTHONPATH="$ZC_ROOT" "$PYTHON" -m zclang fmt --check src/city_defense.zc
+./build/city_defense --verify-equilibrium
 
 echo "=== ALL CHECKS PASSED ==="

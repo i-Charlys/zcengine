@@ -7,7 +7,7 @@ LDFLAGS_EXTRA := -lm -ldl
 
 .PHONY: all ubsan fmt verify clean
 
-all: $(BUILD)/zcengine
+all: $(BUILD)/zcengine $(BUILD)/city_defense
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -15,6 +15,10 @@ $(BUILD):
 $(BUILD)/zcengine: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
 	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --opt O3 \
 		src/zcengine.zc runtime/zc_eng_shim.c -o $(BUILD)/zcengine
+
+$(BUILD)/city_defense: src/city_defense.zc runtime/zc_city_shim.c runtime/zc_city_*.h | $(BUILD)
+	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --opt O3 \
+		src/city_defense.zc runtime/zc_city_shim.c -o $(BUILD)/city_defense
 
 ubsan: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
 	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --emit-c $(BUILD)/zcengine_gen.c src/zcengine.zc
