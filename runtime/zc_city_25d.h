@@ -1262,6 +1262,10 @@ static inline void zc_city_render_frame(ZcCityRenderer *r, const ZcCityHudState 
     const float amb = is_voxel ? 0.54f : (use_painted ? 0.56f : 0.30f);
 
     uint32_t active_lights = do_point_lights ? r->light_count : 0u;
+    /* Longest step of a frame. Each row only writes its own pixels. */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8)
+#endif
     for (uint32_t y = 0u; y < h; y++) {
         float fog_t = 0.0f;
         if (do_fog) {

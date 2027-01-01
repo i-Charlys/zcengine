@@ -86,7 +86,10 @@ echo "=== [8/9] City Defense 2.5D build, format, UBSan & equilibrium check ==="
 cc -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -c runtime/zc_city_shim.c -o build/zc_city_shim.o
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     -c runtime/zc_city_shim.c -o build/zc_city_shim_ubsan.o
-PYTHONPATH="$ZC_ROOT" "$PYTHON" -m zclang --strict-syntax --opt O3 \
+# Lighting pass on every core (Linux: libgomp).
+CITY_OMP=""
+[ "$(uname -s)" = Linux ] && CITY_OMP="--cflag=-fopenmp -l gomp"
+PYTHONPATH="$ZC_ROOT" "$PYTHON" -m zclang --strict-syntax --opt O3 $CITY_OMP \
     src/city_defense.zc runtime/zc_city_shim.c -o build/city_defense
 PYTHONPATH="$ZC_ROOT" "$PYTHON" -m zclang fmt --check src/city_defense.zc
 ./build/city_defense --verify-equilibrium

@@ -4,6 +4,8 @@ CC      ?= gcc
 BUILD   := build
 CFLAGS_EXTRA := -std=c11 -Wall -Wextra -Werror -Wpedantic -Iruntime
 LDFLAGS_EXTRA := -lm -ldl
+# Lighting pass on every core. `make CITY_OMP=` builds it on one core.
+CITY_OMP ?= $(if $(filter Linux,$(shell uname -s)),--cflag=-fopenmp -l gomp)
 
 .PHONY: all ubsan fmt verify clean
 
@@ -18,7 +20,7 @@ $(BUILD)/zcengine: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
 
 $(BUILD)/city_defense: src/city_defense.zc runtime/zc_city_shim.c runtime/zc_city_*.h | $(BUILD)
 	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --opt O3 \
-		src/city_defense.zc runtime/zc_city_shim.c -o $(BUILD)/city_defense
+		$(CITY_OMP) src/city_defense.zc runtime/zc_city_shim.c -o $(BUILD)/city_defense
 
 ubsan: src/zcengine.zc runtime/zc_eng_shim.c runtime/*.h | $(BUILD)
 	PYTHONPATH=$(ZC_ROOT) $(PYTHON) -m zclang --strict-syntax --emit-c $(BUILD)/zcengine_gen.c src/zcengine.zc
