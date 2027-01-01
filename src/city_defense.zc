@@ -260,85 +260,36 @@ fn pop_capacity(st: &CityState) -> i32 {
     2i32 + sum_building_lvls(st, BLD_FARM) * 2i32 + sum_building_lvls(st, BLD_BARRACKS) * 3i32
 }
 
+// Dead rows leave the table at once, so the live count is the row count.
 fn count_alive_enemies() -> i32 {
-    c: i32 := 0i32
-    for e in Enemies.Alive {
-        if e.hp > 0i32 {
-            c = c + 1i32
-        }
-    }
-    c
+    Enemies.Alive.count() as i32
 }
 
 fn count_alive_defenders() -> i32 {
-    c: i32 := 0i32
-    for d in Defenders.Alive {
-        if d.hp > 0i32 {
-            c = c + 1i32
-        }
-    }
-    c
+    Defenders.Alive.count() as i32
 }
 
 fn spawn_enemy_slot(x: i32, z: i32, vx: i32, hp: i32, dmg: i32, bounty: i32, kind: i32) {
-    reused := false
-    for e in Enemies.Alive {
-        if !reused && e.hp <= 0i32 {
-            e.x = x
-            e.z = z
-            e.vx = vx
-            e.hp = hp
-            e.max_hp = hp
-            e.dmg = dmg
-            e.bounty = bounty
-            e.kind = kind
-            e.atk_cd = 0i32
-            reused = true
-        }
-    }
-    if !reused && Enemies.Alive.count() < 250 {
+    if Enemies.Alive.count() < 250 {
         _he := Enemies.spawn_Alive(x, z, vx, hp, hp, dmg, bounty, kind, 0i32)
     }
 }
 
 fn spawn_defender_slot(x: i32, z: i32, hp: i32, dmg: i32) {
-    reused := false
-    for d in Defenders.Alive {
-        if !reused && d.hp <= 0i32 {
-            d.x = x
-            d.z = z
-            d.hp = hp
-            d.max_hp = hp
-            d.dmg = dmg
-            d.atk_cd = 0i32
-            reused = true
-        }
-    }
-    if !reused && Defenders.Alive.count() < 60 {
+    if Defenders.Alive.count() < 60 {
         _hd := Defenders.spawn_Alive(x, z, hp, hp, dmg, 0i32)
     }
 }
 
 fn spawn_bolt_slot(x: i32, z: i32, vx: i32, dmg: i32, ttl: i32) {
-    reused := false
-    for b in Bolts.Flying {
-        if !reused && b.ttl <= 0i32 {
-            b.x = x
-            b.z = z
-            b.vx = vx
-            b.dmg = dmg
-            b.ttl = ttl
-            reused = true
-        }
-    }
-    if !reused && Bolts.Flying.count() < 120 {
+    if Bolts.Flying.count() < 120 {
         _hb := Bolts.spawn_Flying(x, z, vx, dmg, ttl)
     }
 }
 
 fn clear_all_enemies() {
     for e in Enemies.Alive {
-        e.hp = 0i32
+        Enemies.delete(e.handle())
     }
 }
 
@@ -517,7 +468,7 @@ fn step_city_tick(st: &CityState) {
         best_z: i32 := 0i32
         found: bool := false
         for e in Enemies.Alive {
-            if e.hp > 0i32 && e.x < best_x {
+            if e.x < best_x {
                 best_x = e.x
                 best_z = e.z
                 found = true
@@ -538,99 +489,96 @@ fn step_city_tick(st: &CityState) {
 
     // 5. Advance Bolts
     for b in Bolts.Flying {
-        if b.ttl > 0i32 {
-            b.x = b.x + b.vx
-            b.ttl = b.ttl - 1i32
-            for e in Enemies.Alive {
-                if b.ttl > 0i32 && e.hp > 0i32 {
-                    dx := e.x - b.x
-                    if dx < 0i32 {
-                        dx = 0i32 - dx
-                    }
-                    if dx < 28000i32 {
-                        e.hp = e.hp - b.dmg
-                        b.ttl = 0i32
-                        if e.hp <= 0i32 {
-                            e.hp = 0i32
-                            st.gold = st.gold + e.bounty
-                            st.kills = st.kills + 1i32
-                        }
+        b.x = b.x + b.vx
+        b.ttl = b.ttl - 1i32
+        for e in Enemies.Alive {
+            if b.ttl > 0i32 {
+                dx := e.x - b.x
+                if dx < 0i32 {
+                    dx = 0i32 - dx
+                }
+                if dx < 28000i32 {
+                    e.hp = e.hp - b.dmg
+                    b.ttl = 0i32
+                    if e.hp <= 0i32 {
+                        st.gold = st.gold + e.bounty
+                        st.kills = st.kills + 1i32
+                        Enemies.delete(e.handle())
                     }
                 }
             }
+        }
+        if b.ttl <= 0i32 {
+            Bolts.delete(b.handle())
         }
     }
 
     // 6. Advance Soldiers defending the wall
     for d in Defenders.Alive {
-        if d.hp > 0i32 {
-            if d.atk_cd > 0i32 {
-                d.atk_cd = d.atk_cd - 1i32
-            }
-            engaged: bool := false
-            for e in Enemies.Alive {
-                if !engaged && e.hp > 0i32 {
-                    dx := e.x - d.x
-                    if dx < 0i32 {
-                        dx = 0i32 - dx
-                    }
-                    if dx < 32000i32 {
-                        engaged = true
-                        if d.atk_cd <= 0i32 {
-                            e.hp = e.hp - d.dmg
-                            d.atk_cd = 12i32
-                            zcd_audio_trigger(SFX_SWORD_CLASH, 320i32, 440i32)
-                            if e.hp <= 0i32 {
-                                e.hp = 0i32
-                                st.gold = st.gold + e.bounty
-                                st.kills = st.kills + 1i32
-                            }
+        if d.atk_cd > 0i32 {
+            d.atk_cd = d.atk_cd - 1i32
+        }
+        engaged: bool := false
+        for e in Enemies.Alive {
+            if !engaged {
+                dx := e.x - d.x
+                if dx < 0i32 {
+                    dx = 0i32 - dx
+                }
+                if dx < 32000i32 {
+                    engaged = true
+                    if d.atk_cd <= 0i32 {
+                        e.hp = e.hp - d.dmg
+                        d.atk_cd = 12i32
+                        zcd_audio_trigger(SFX_SWORD_CLASH, 320i32, 440i32)
+                        if e.hp <= 0i32 {
+                            st.gold = st.gold + e.bounty
+                            st.kills = st.kills + 1i32
+                            Enemies.delete(e.handle())
                         }
                     }
                 }
             }
-            if !engaged && d.x < MAX_DEF_X {
-                d.x = d.x + 5200i32
-            }
+        }
+        if !engaged && d.x < MAX_DEF_X {
+            d.x = d.x + 5200i32
         }
     }
 
     // 7. Advance Enemies & attack Soldiers / Wall
     for e in Enemies.Alive {
-        if e.hp > 0i32 {
-            if e.atk_cd > 0i32 {
-                e.atk_cd = e.atk_cd - 1i32
-            }
-            blocked: bool := false
-            for d in Defenders.Alive {
-                if !blocked && d.hp > 0i32 {
-                    dx := e.x - d.x
-                    if dx < 0i32 {
-                        dx = 0i32 - dx
-                    }
-                    if dx < 32000i32 {
-                        blocked = true
-                        if e.atk_cd <= 0i32 {
-                            d.hp = d.hp - e.dmg
-                            e.atk_cd = 16i32
-                            if d.hp < 0i32 {
-                                d.hp = 0i32
-                            }
+        if e.atk_cd > 0i32 {
+            e.atk_cd = e.atk_cd - 1i32
+        }
+        blocked: bool := false
+        for d in Defenders.Alive {
+            if !blocked {
+                dx := e.x - d.x
+                if dx < 0i32 {
+                    dx = 0i32 - dx
+                }
+                if dx < 32000i32 {
+                    blocked = true
+                    if e.atk_cd <= 0i32 {
+                        d.hp = d.hp - e.dmg
+                        e.atk_cd = 16i32
+                        if d.hp <= 0i32 {
+                            Defenders.delete(d.handle())
                         }
                     }
                 }
             }
-            if !blocked {
-                if e.x > WALL_X {
-                    e.x = e.x + e.vx
-                    if e.x < WALL_X {
-                        e.x = WALL_X
-                    }
-                } else {
-                    if e.atk_cd <= 0i32 {
-                        st.wall_hp = st.wall_hp - e.dmg
-                        e.atk_cd = 18i32
-                    }
+        }
+        if !blocked {
+            if e.x > WALL_X {
+                e.x = e.x + e.vx
+                if e.x < WALL_X {
+                    e.x = WALL_X
+                }
+            } else {
+                if e.atk_cd <= 0i32 {
+                    st.wall_hp = st.wall_hp - e.dmg
+                    e.atk_cd = 18i32
                 }
             }
         }
@@ -673,19 +621,13 @@ fn render_city(st: &CityState, film_slot: i32) {
 
     zcd_draw_reset()
     for d in Defenders.Alive {
-        if d.hp > 0i32 {
-            zcd_draw_push(d.x, d.z, d.hp, d.max_hp, 2i32)
-        }
+        zcd_draw_push(d.x, d.z, d.hp, d.max_hp, 2i32)
     }
     for e in Enemies.Alive {
-        if e.hp > 0i32 {
-            zcd_draw_push(e.x, e.z, e.hp, e.max_hp, e.kind)
-        }
+        zcd_draw_push(e.x, e.z, e.hp, e.max_hp, e.kind)
     }
     for b in Bolts.Flying {
-        if b.ttl > 0i32 {
-            zcd_draw_push(b.x, b.z, 1i32, 1i32, 3i32)
-        }
+        zcd_draw_push(b.x, b.z, 1i32, 1i32, 3i32)
     }
     _rc := zcd_render_frame(
         st.wave,
@@ -801,7 +743,7 @@ fn cmd_render_video(st: &CityState, total_frames: i32) -> i64 {
         render_city(st, -1i32)
         elite_alive: i32 := 0i32
         for e in Enemies.Alive {
-            if e.hp > 0i32 && e.kind == 1i32 {
+            if e.kind == 1i32 {
                 elite_alive = 1i32
             }
         }
