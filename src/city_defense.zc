@@ -406,7 +406,8 @@ fn try_recruit_soldier(st: &CityState) -> bool {
         bar_l := sum_building_lvls(st, BLD_BARRACKS)
         hp := 60i32 + bar_l * 18i32 + forge_l * 24i32
         dmg := 10i32 + forge_l * 9i32 + bar_l * 3i32
-        dz := (((st.tick * 17i32) % 5i32) - 2i32) * 20000i32
+        // `st.tick % 5` first: `st.tick * 17` overflows after a day at 1200 frames/s.
+        dz := ((((st.tick % 5i32) * 17i32) % 5i32) - 2i32) * 20000i32
         spawn_defender_slot(SPAWN_DEF_X, dz, hp, dmg)
         return true
     }
@@ -447,7 +448,8 @@ fn try_upgrade_wall(st: &CityState) -> bool {
 }
 
 fn step_city_tick(st: &CityState) {
-    st.tick = st.tick + 1i32
+    // Wraps on a multiple of every period read from it (45, 50, 180), before i32 does.
+    st.tick = (st.tick + 1i32) % 1800000000i32
     if st.tower_flash > 0i32 {
         st.tower_flash = st.tower_flash - 1i32
     }
@@ -815,46 +817,43 @@ fn cmd_render_video(st: &CityState, total_frames: i32) -> i64 {
     rc as i64
 }
 
-fn cmd_interactive(init_style: i32) -> i64 {
-    if zcd_init() != 0i32 {
-        return 1
-    }
-    zcd_set_style(init_style)
-    if zcd_win_open() != 1i32 {
-        out_ln("{\"info\":\"No SDL2 display available; falling back to --verify-equilibrium\"}")
-        return cmd_verify_equilibrium()
-    }
-    st := make_initial_city()
-    st.style = init_style
-    start_wave(&st, 1i32)
-    snap_e := Enemies.snapshot()
-    snap_d := Defenders.snapshot()
-    snap_b := Bolts.snapshot()
-    snap_st := st
-    paused: bool := false
+// The game has no loop of its own: a frame is a cycle of two states, and
+// `run_until_idle` goes round it until the row reaches `Quit`. Both phases are
+// walls (they call the window), so the game may run any number of frames.
+table Frame [cap 1] {
+    state Input { paused: bool }
+    state Draw { paused: bool }
+    state Quit { paused: bool }
+}
 
-    frame_i: i64 := 0
-    while frame_i < 2_000_000_000 {
-        frame_i += 1
+// Read one key, apply it, and advance the city by one tick.
+phase Play(st: &CityState, snap_st: &CityState, snap_e: &Snapshot<Enemies>, snap_d: &Snapshot<Defenders>, snap_b: &Snapshot<Bolts>)
+    reads(Frame.Input.paused)
+    transitions(Frame: Input -> Draw, Frame: Input -> Quit)
+{
+    for f in Frame.Input {
         key := zcd_win_poll_key()
+        paused: bool := f.paused
         if key == 1i32 {
-            stop
-        } else if key == 2i32 {
-            _ := try_build_or_upgrade(&st, BLD_FARM)
+            Frame.move_state(f.handle(), Input -> Quit, paused)
+            next
+        }
+        if key == 2i32 {
+            _ := try_build_or_upgrade(st, BLD_FARM)
         } else if key == 3i32 {
-            _ := try_build_or_upgrade(&st, BLD_LUMBER)
+            _ := try_build_or_upgrade(st, BLD_LUMBER)
         } else if key == 4i32 {
-            _ := try_build_or_upgrade(&st, BLD_QUARRY)
+            _ := try_build_or_upgrade(st, BLD_QUARRY)
         } else if key == 5i32 {
-            _ := try_build_or_upgrade(&st, BLD_BARRACKS)
+            _ := try_build_or_upgrade(st, BLD_BARRACKS)
         } else if key == 10i32 {
-            _ := try_build_or_upgrade(&st, BLD_FORGE)
+            _ := try_build_or_upgrade(st, BLD_FORGE)
         } else if key == 11i32 {
-            _ := try_recruit_soldier(&st)
+            _ := try_recruit_soldier(st)
         } else if key == 12i32 {
-            _ := try_recruit_archer(&st)
+            _ := try_recruit_archer(st)
         } else if key == 13i32 {
-            _ := try_upgrade_wall(&st)
+            _ := try_upgrade_wall(st)
         } else if key == 14i32 {
             st.selected_slot = (st.selected_slot + 4i32) % 5i32
         } else if key == 15i32 {
@@ -882,11 +881,42 @@ fn cmd_interactive(init_style: i32) -> i64 {
                 snap_b = Bolts.snapshot()
                 snap_st = st
             }
-            step_city_tick(&st)
+            step_city_tick(st)
         }
-        render_city(&st, -1i32)
-        zcd_win_present()
+        Frame.move_state(f.handle(), Input -> Draw, paused)
     }
+}
+
+// Draw and show the frame.
+phase Show(st: &CityState)
+    reads(Frame.Draw.paused)
+    transitions(Frame: Draw -> Input)
+{
+    for f in Frame.Draw {
+        render_city(st, -1i32)
+        zcd_win_present()
+        Frame.move_state(f.handle(), Draw -> Input, f.paused)
+    }
+}
+
+fn cmd_interactive(init_style: i32) -> i64 {
+    if zcd_init() != 0i32 {
+        return 1
+    }
+    zcd_set_style(init_style)
+    if zcd_win_open() != 1i32 {
+        out_ln("{\"info\":\"No SDL2 display available; falling back to --verify-equilibrium\"}")
+        return cmd_verify_equilibrium()
+    }
+    st := make_initial_city()
+    st.style = init_style
+    start_wave(&st, 1i32)
+    snap_e := Enemies.snapshot()
+    snap_d := Defenders.snapshot()
+    snap_b := Bolts.snapshot()
+    snap_st := st
+    _f := Frame.spawn_Input(false)
+    run_until_idle(Play(&st, &snap_st, &snap_e, &snap_d, &snap_b), Show(&st))
     zcd_win_close()
     0
 }
